@@ -87,24 +87,40 @@ export class TokenStorage {
   }
 
   /**
+   * Read through the adapter. A custom or async adapter that throws or
+   * rejects (storage disabled, AsyncStorage native module error) reads as
+   * "no value" instead of crashing every auth check that touches storage.
+   * Writes still propagate errors so a failed login can report them.
+   */
+  private async read(key: string): Promise<string | null> {
+    try {
+      const value = await this.adapter.getItem(key);
+      return value ?? null;
+    } catch (error) {
+      console.warn('[TokenStorage] Storage read failed:', error);
+      return null;
+    }
+  }
+
+  /**
    * Get access token
    */
   async getAccessToken(): Promise<string | null> {
-    return await this.adapter.getItem(STORAGE_KEYS.ACCESS_TOKEN);
+    return this.read(STORAGE_KEYS.ACCESS_TOKEN);
   }
 
   /**
    * Get refresh token
    */
   async getRefreshToken(): Promise<string | null> {
-    return await this.adapter.getItem(STORAGE_KEYS.REFRESH_TOKEN);
+    return this.read(STORAGE_KEYS.REFRESH_TOKEN);
   }
 
   /**
    * Check if cookies are blocked (localStorage mode)
    */
   async areCookiesBlocked(): Promise<boolean> {
-    const flag = await this.adapter.getItem(STORAGE_KEYS.COOKIES_BLOCKED);
+    const flag = await this.read(STORAGE_KEYS.COOKIES_BLOCKED);
     return flag === 'true';
   }
 
@@ -112,7 +128,20 @@ export class TokenStorage {
    * Clear all tokens
    */
   async clearTokens(): Promise<void> {
-    await this.adapter.clear();
+    try {
+      await this.adapter.clear();
+    } catch (error) {
+      // Fall back to removing our own keys one by one; never let a failing
+      // clear() leave tokens behind on logout.
+      console.warn('[TokenStorage] Storage clear failed, removing keys individually:', error);
+      for (const key of Object.values(STORAGE_KEYS)) {
+        try {
+          await this.adapter.removeItem(key);
+        } catch {
+          // Nothing more we can do.
+        }
+      }
+    }
   }
 
   /**

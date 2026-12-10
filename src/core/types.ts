@@ -189,6 +189,16 @@ export interface AuthEndpoints {
   verifyMfa: string;
   changeEmail: string;
   deleteAccount: string;
+  /** POST, exchanges a single-use `oauth_code` for a session (flask-headless-auth >= 0.3.0). */
+  oauthExchange: string;
+  /** GET, lists which OAuth providers the backend has configured (flask-headless-auth >= 0.3.0). */
+  oauthProviders: string;
+}
+
+/** Response of GET {apiPrefix}/oauth/providers. */
+export interface OAuthProvidersResponse {
+  providers: { google: boolean; microsoft: boolean; [provider: string]: boolean };
+  enabled: string[];
 }
 
 export type StorageStrategy = 'cookie-first' | 'localStorage-only' | 'auto';

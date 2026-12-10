@@ -92,57 +92,86 @@ export function createAuthFetch(options: FetchWithAuthOptions) {
   return async (url: RequestInfo | URL, init?: RequestInit): Promise<Response> => {
     let retryCount = 0;
 
+    // A Request object's body can only be read once. Keep an untouched
+    // template and send a fresh clone on every attempt, so the retry after
+    // a 401 is not a "body already used" TypeError.
+    const isRequest = typeof Request !== 'undefined' && url instanceof Request;
+    const template = isRequest ? (url as Request) : null;
+    const signal: AbortSignal | null | undefined = init?.signal ?? template?.signal;
+
+    // A streaming body is consumed by the first attempt and cannot be
+    // replayed, so such requests are sent once and never retried.
+    const body = init?.body as unknown;
+    const bodyIsStream =
+      typeof ReadableStream !== 'undefined' && body instanceof ReadableStream;
+    const canRetry = !bodyIsStream;
+
     const makeRequest = async (): Promise<Response> => {
       // Get token (null in cookie mode, string in localStorage mode)
       const token = await getAccessToken();
 
       if (debug) {
-        console.log('[authFetch] Making request:', url, token ? 'with token' : 'cookie mode');
+        console.log('[authFetch] Making request:', template ? template.url : url, token ? 'with token' : 'cookie mode');
       }
 
-      // Merge headers properly, preserving user's headers
-      const headers = new Headers(init?.headers);
-      
+      // Merge headers, preserving the caller's. When a Request was passed
+      // without init.headers, its own headers are the base: passing
+      // `headers` in init replaces a Request's headers wholesale, which
+      // used to drop every custom header on Request inputs.
+      const headers = new Headers(init?.headers ?? template?.headers);
+
       // Add Authorization header if we have a token (localStorage mode)
       if (token) {
         headers.set('Authorization', `Bearer ${token}`);
       }
 
-      // Make request with ALL user-provided options
-      const response = await fetch(url, {
+      const input: RequestInfo | URL = template ? template.clone() : url;
+      const response = await fetch(input, {
         ...init, // Spread ALL user options (method, body, signal, cache, etc.)
         headers, // Use merged headers
         credentials: init?.credentials ?? 'include', // Default to 'include' for cookies, but allow override
       });
 
-      // If 401 and we haven't exceeded retries, refresh and try again
-      if (response.status === 401 && retryCount < maxRetries) {
-        retryCount++;
-
-        if (debug) {
-          console.log(`[authFetch] Got 401, attempting refresh (retry ${retryCount}/${maxRetries})`);
-        }
-
-        // Refresh token
-        if (refreshAccessToken) {
-          const refreshSuccess = await refreshAccessToken();
-          
-          if (!refreshSuccess) {
-            if (debug) {
-              console.warn('[authFetch] Token refresh failed');
-            }
-            return response;
-          }
-        } else {
-          // No refresh function, just get fresh token
-          await getAccessToken({ forceRefresh: true });
-        }
-
-        // Retry request
-        return makeRequest();
+      if (response.status !== 401 || retryCount >= maxRetries) {
+        return response;
       }
 
-      return response;
+      // Never refresh or retry on behalf of a caller that has already
+      // given up on this request.
+      if (signal?.aborted) {
+        return response;
+      }
+      if (!canRetry) {
+        if (debug) {
+          console.warn('[authFetch] Got 401 on a request with a one-shot (stream) body; not retrying');
+        }
+        return response;
+      }
+
+      retryCount++;
+
+      if (debug) {
+        console.log(`[authFetch] Got 401, attempting refresh (retry ${retryCount}/${maxRetries})`);
+      }
+
+      if (refreshAccessToken) {
+        const refreshSuccess = await refreshAccessToken();
+        if (!refreshSuccess) {
+          if (debug) {
+            console.warn('[authFetch] Token refresh failed');
+          }
+          return response;
+        }
+      } else {
+        // No refresh function, just get fresh token
+        await getAccessToken({ forceRefresh: true });
+      }
+
+      if (signal?.aborted) {
+        return response;
+      }
+
+      return makeRequest();
     };
 
     return makeRequest();

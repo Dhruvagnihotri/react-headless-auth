@@ -16,8 +16,21 @@ export type { AuthContextValue } from './react/AuthContext';
 export { PermissionGate, RoleGate, SessionManager, AuditLogViewer } from './react/components';
 export type { PermissionGateProps } from './react/components';
 
+// OAuth callback page helpers (popup and redirect flows)
+export { OAuthCallback, useOAuthCallback } from './react/components';
+export type { OAuthCallbackProps, UseOAuthCallbackOptions, UseOAuthCallbackReturn, OAuthCallbackStatus } from './react/components';
+export { completeOAuthPopup } from './core/completeOAuthPopup';
+export type { CompleteOAuthPopupOptions, CompleteOAuthPopupResult, OAuthCallbackMode } from './core/completeOAuthPopup';
+export { parseOAuthCallbackUrl, stripOAuthParams, scrubOAuthParamsFromLocation } from './core/oauthUrl';
+export type { OAuthUrlResult, ParsedOAuthUrl } from './core/oauthUrl';
+export { waitForPopupResult } from './core/waitForPopupResult';
+export type { PopupResult, PopupHandle, WaitForPopupOptions } from './core/waitForPopupResult';
+export { generateOAuthNonce, OAUTH_MESSAGE_TYPE, OAUTH_BROADCAST_CHANNEL, OAUTH_STORAGE_PREFIX, OAUTH_NONCE_PARAM } from './core/oauthChannel';
+export type { OAuthPopupMessage } from './core/oauthChannel';
+
 // Core exports (for advanced users)
 export { AuthClient } from './core/AuthClient';
+export type { RefreshFailureReason } from './core/AuthClient';
 export { RBACClient } from './core/RBACClient';
 export { AdminClient } from './core/AdminClient';
 export { TokenStorage, LocalStorageAdapter } from './core/TokenStorage';
@@ -54,6 +67,7 @@ export type {
   AuthEndpoints,
   StorageStrategy,
   StorageAdapter,
+  OAuthProvidersResponse,
 } from './core/types';
 
 // Extensibility

@@ -295,6 +295,69 @@ function SocialLogin() {
 }
 ```
 
+#### Popup OAuth (keeps React state, no full-page redirect)
+
+```tsx
+function SocialLoginPopup() {
+  const { googleLoginPopup } = useAuth();
+  return (
+    <button onClick={async () => {
+      const { success, error } = await googleLoginPopup(); // callback path defaults to /auth/oauth-callback
+      if (!success) console.warn('OAuth failed:', error);   // 'popup_closed', 'popup_timeout', 'access_denied', ...
+    }}>
+      Continue with Google
+    </button>
+  );
+}
+```
+
+The popup lands on your callback route. Render the library's callback component there instead of writing your own:
+
+```tsx
+// app/auth/oauth-callback/page.tsx (Next.js App Router)
+'use client';
+import { OAuthCallback } from '@headlesskits/react-headless-auth';
+
+export default function OAuthCallbackPage() {
+  return <OAuthCallback redirectTo="/" />;
+}
+```
+
+`<OAuthCallback />` (or the framework-agnostic `completeOAuthPopup()` from the core) reads the result from the URL
+(`#access_token=...`, `?access_token=...`, `?oauth_code=...` or `?error=...`), removes it from the address bar with
+`history.replaceState` before anything else runs, and hands it to the opener over three channels at once:
+`window.opener.postMessage`, a `BroadcastChannel`, and a short-lived `localStorage` entry. Each popup attempt carries a
+random `oauth_nonce` and only a result with the matching nonce is accepted. This matters because Google and Microsoft
+serve their sign-in pages with Cross-Origin-Opener-Policy headers that can null `window.opener`, which used to leave the
+user signed in on the server while the app never found out. If the page was reached through a full-page redirect
+(popup blocked, or `googleLogin()`), it completes the sign-in in place through `<AuthProvider>` and then navigates to
+`redirectTo` (pass `navigate={router.replace}` for a soft navigation).
+
+Errors from a full-page redirect return are exposed as `oauthError` on `useAuth()` (call `clearOAuthError()` once shown).
+
+#### Keeping tokens out of URLs (flask-headless-auth 0.3.0+)
+
+By default the backend appends tokens to the redirect URL as query parameters, which end up in browser history and in
+analytics (`$current_url` in PostHog, for example). The library scrubs them as early as it can, but the safest setup is
+to stop putting them there:
+
+| `AUTHSVC_OAUTH_TOKEN_TRANSPORT` | URL the frontend receives | Handled by |
+|---|---|---|
+| `'query'` (default, legacy) | `?access_token=...&refresh_token=...` | AuthProvider and `<OAuthCallback />` |
+| `'fragment'` | `#access_token=...&refresh_token=...` (never sent to servers) | AuthProvider and `<OAuthCallback />` |
+| `'code'` (recommended) | `?oauth_code=<single use, 60s>` exchanged via `POST /oauth/exchange` | AuthProvider and `<OAuthCallback />` |
+
+The code is exchanged exactly once, even under React StrictMode's double effects.
+
+#### Migrating a hand-written popup callback page (1.2.x to 1.3.0)
+
+1. Upgrade to `@headlesskits/react-headless-auth@^1.3.0`. Nothing else changes yet: existing callback pages that post
+   `{ type: 'oauth-tokens', access_token, refresh_token }` to `window.opener` are still accepted.
+2. Replace the body of your callback page with `<OAuthCallback />` (or call `completeOAuthPopup()` on load if you are not
+   using React) and delete the old `postMessage` / `window.opener` / "redirect to `/?access_token=`" code.
+3. Deploy the frontend, then switch the backend to `AUTHSVC_OAUTH_TOKEN_TRANSPORT = 'code'` (or `'fragment'`). A
+   hand-written callback page does not understand `oauth_code`, so do step 2 first.
+
 ### Protected Route
 
 ```tsx
@@ -358,8 +421,13 @@ const {
   refreshUser,       // () => Promise<void>
   
   // OAuth
-  googleLogin,       // (redirectUri?) => void
-  microsoftLogin,    // (redirectUri?) => void
+  googleLogin,         // (redirectPath?) => void, full-page redirect
+  microsoftLogin,      // (redirectPath?) => void, full-page redirect
+  googleLoginPopup,    // (callbackPath?, customParams?) => Promise<{ success, error? }>
+  microsoftLoginPopup, // (callbackPath?, customParams?) => Promise<{ success, error? }>
+  oauthError,          // string | null, error from the last full-page OAuth return
+  clearOAuthError,     // () => void
+  getOAuthProviders,   // () => Promise<{ providers: { google, microsoft }, enabled }>
 } = useAuth();
 ```
 
@@ -370,7 +438,7 @@ const {
   user,         // Current user object
   updateUser,   // Update user profile
   refreshUser,  // Refetch user data
-  isLoading,    // Update in progress
+  isLoading,    // Initial auth check in progress (same as useAuth().loading)
 } = useUser();
 ```
 
@@ -557,19 +625,15 @@ POST /api/auth/token/refresh
 <details>
 <summary><strong>Does this work with React Native?</strong></summary>
 
-**Yes!** Use the framework-agnostic core with AsyncStorage:
+**Yes!** Pass the AsyncStorage adapter to `<AuthProvider storageAdapter={...}>` (see REACT_NATIVE.md), or use the
+framework-agnostic core directly:
 
 ```typescript
-import { AuthClient, TokenStorage } from '@headlesskits/react-headless-auth/core';
+import { AuthClient, TokenStorage, AsyncStorageAdapter } from '@headlesskits/react-headless-auth/native';
 import AsyncStorage from '@react-native-async-storage/async-storage';
 
-const storage = new TokenStorage({
-  getItem: AsyncStorage.getItem,
-  setItem: AsyncStorage.setItem,
-  removeItem: AsyncStorage.removeItem,
-});
-
-const authClient = new AuthClient({ apiBaseUrl: '...' }, storage);
+const storage = new TokenStorage('localStorage-only', new AsyncStorageAdapter(AsyncStorage));
+const authClient = new AuthClient({ apiBaseUrl: '...', storageStrategy: 'localStorage-only' }, storage);
 ```
 </details>
 
@@ -613,7 +677,7 @@ User receives email with reset link.
 <details>
 <summary><strong>What about email verification?</strong></summary>
 
-flask-headless-auth generates tokens and URLs — you send the emails via hooks using any provider:
+flask-headless-auth generates tokens and URLs, and you send the emails via hooks using any provider:
 
 ```python
 app.config['FRONTEND_URL'] = 'https://yourapp.com'
@@ -807,13 +871,13 @@ MIT © Dhruv Agnihotri
 ## 🎉 Success Stories
 
 > *"Switched from Auth0 to headlesskits. Saved $3,600/year and actually have better control. Setup took 10 minutes."*  
-> — SaaS Founder
+> (SaaS Founder)
 
 > *"Finally, authentication that doesn't require a PhD. Just works out of the box."*  
-> — Indie Developer
+> (Indie Developer)
 
 > *"We needed self-hosted auth for HIPAA compliance. This was perfect - secure, simple, and actually maintained."*  
-> — Healthcare Startup CTO
+> (Healthcare Startup CTO)
 
 **Have a story?** Share it with us! We'd love to hear how you're using headlesskits.
 
@@ -869,7 +933,7 @@ The roadmap for HeadlessKit ecosystem:
 
 <div align="center">
 
-### ⭐ Star us on GitHub — it helps others discover the project!
+### ⭐ Star us on GitHub: it helps others discover the project!
 
 [![GitHub stars](https://img.shields.io/github/stars/Dhruvagnihotri/react-headless-auth?style=social)](https://github.com/Dhruvagnihotri/react-headless-auth)
 

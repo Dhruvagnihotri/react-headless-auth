@@ -40,4 +40,6 @@ export const DEFAULT_ENDPOINTS: AuthEndpoints = {
   verifyMfa: '/verify-mfa',
   changeEmail: '/change-email',
   deleteAccount: '/delete-account',
+  oauthExchange: '/oauth/exchange',
+  oauthProviders: '/oauth/providers',
 };

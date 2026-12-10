@@ -5,13 +5,16 @@
 import { useAuth } from './useAuth';
 
 export function useUser() {
-  const { user, refreshUser, updateUser } = useAuth();
-  
+  const { user, loading, refreshUser, updateUser } = useAuth();
+
   return {
     user,
     refreshUser,
     updateUser,
-    isLoading: user === null,
+    // True while the initial auth check is running. This used to be
+    // `user === null`, which read as "loading" forever for a signed-out
+    // visitor, so `if (isLoading) return <Spinner />` never resolved.
+    isLoading: loading,
   };
 }
 

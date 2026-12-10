@@ -492,6 +492,42 @@ Microsoft OAuth callback (handled automatically).
 
 ---
 
+#### How the OAuth result reaches the frontend
+
+Controlled by `AUTHSVC_OAUTH_TOKEN_TRANSPORT` (flask-headless-auth 0.3.0+). The redirect URL's path and query are
+preserved, so the popup's `?oauth_nonce=` survives.
+
+| Value | Redirect |
+|---|---|
+| `'query'` (default) | `<redirect_uri>?access_token=...&refresh_token=...` |
+| `'fragment'` | `<redirect_uri>#access_token=...&refresh_token=...` |
+| `'code'` | `<redirect_uri>?oauth_code=<single-use code, 60s TTL>` |
+
+Errors always arrive as `?error=<code>`.
+
+---
+
+#### **POST /api/auth/oauth/exchange**
+Exchange a single-use `oauth_code` for a session (transport `'code'`).
+
+**Body:** `{ "code": "..." }`
+
+**Response:** same shape as `POST /login` (tokens in the body when the delivery mode puts them there, cookies
+otherwise), or `400 { "error": "invalid_or_expired_code" }`.
+
+Frontend: `authClient.exchangeOAuthCode(code)`. AuthProvider and `<OAuthCallback />` call it for you.
+
+---
+
+#### **GET /api/auth/oauth/providers**
+Public. Which providers are configured.
+
+**Response:** `{ "providers": { "google": true, "microsoft": false }, "enabled": ["google"] }`
+
+Frontend: `authClient.getOAuthProviders()` or `useAuth().getOAuthProviders()`.
+
+---
+
 ### RBAC Endpoints (`/api/rbac`)
 
 #### **Role Management**
@@ -1680,10 +1716,44 @@ const token = await authClient.getAccessToken(options?)
 await authClient.refreshToken()
 
 // OAuth
-const url = authClient.getOAuthUrl('google', 'http://localhost:3000/callback')
-authClient.googleLogin(redirectPath?)
-authClient.microsoftLogin(redirectPath?)
+const url = authClient.getOAuthUrl('google', 'http://localhost:3000/callback', customParams?)
+const session = await authClient.exchangeOAuthCode(code)   // single-use, deduped per code
+const { providers, enabled } = await authClient.getOAuthProviders()
+
+// Why did the last refresh fail? 'rejected' | 'no_refresh_token' | 'network' | 'server' | 'superseded' | null
+authClient.getLastRefreshFailure()
 ```
+
+Only `'rejected'` (the backend answered 400/401/403/422 to the refresh call) clears stored tokens. Network errors and
+5xx responses keep them, so a flaky connection or a backend restart no longer logs users out.
+
+#### **completeOAuthPopup()** (OAuth callback page, framework-agnostic)
+
+```typescript
+import { completeOAuthPopup } from '@headlesskits/react-headless-auth/core';
+
+const outcome = completeOAuthPopup({
+  autoClose: true,      // close the popup after delivering (default true)
+  closeDelayMs: 100,    // default 100
+  // messageType, channelName, storageKeyPrefix, storageTtlMs: advanced overrides
+});
+// outcome.mode: 'popup' (delivered to the opener), 'redirect' (no popup: complete in place), or 'none'
+// outcome.result: { kind: 'tokens' | 'code' | 'error' | 'none', ... }
+```
+
+Run it on the callback page. It parses `#access_token`, `?access_token`, `?oauth_code`, `?error` and `?oauth_nonce`,
+scrubs them all from the URL via `history.replaceState` before doing anything else, then delivers
+`{ type: 'oauth-tokens', nonce, ... }` via `window.opener.postMessage` (to its own origin), a `BroadcastChannel` named
+`headlesskits-oauth`, and `localStorage['headlesskits_oauth_result:<nonce>']` (expires after 60s; the opener removes it).
+Calling it twice on one page load returns the first outcome without delivering again.
+
+The opener side (`googleLoginPopup` / `microsoftLoginPopup`, or `waitForPopupResult` for custom setups) listens on all
+three channels, accepts only its own nonce, polls `localStorage` on every tick, and after the popup reads as closed waits
+a grace period (`closedGraceMs`, default 2000 ms) before resolving `popup_closed`. Because Chrome reports a
+COOP-severed popup as closed while the user is still on the provider's page, that countdown only starts once the opener
+window has focus again (`deferCloseWhileUnfocused`, default true); the 5 minute hard timeout still applies. Nonce-less `postMessage` results from
+older hand-written callback pages are still accepted (`allowLegacyMessages`, default true).
+
 
 **Types:**
 ```typescript
@@ -1984,6 +2054,7 @@ import { useUser } from 'react-headless-auth';
 **Usage:**
 ```typescript
 function UserProfile() {
+  // isLoading: true while the initial auth check runs (before 1.3.0 it was `user === null`)
   const { user, refreshUser, updateUser, isLoading } = useUser();
 
   if (!user) return null;
@@ -2272,6 +2343,30 @@ function AuditHistory() {
 ---
 
 ### React Components
+
+#### **OAuthCallback** / **useOAuthCallback**
+
+Drop-in OAuth callback page for the popup flow (and the full-page redirect fallback).
+
+```tsx
+import { OAuthCallback, useOAuthCallback } from '@headlesskits/react-headless-auth';
+
+// app/auth/oauth-callback/page.tsx
+export default function Page() {
+  return <OAuthCallback redirectTo="/" />;
+}
+
+// Custom UI
+<OAuthCallback navigate={router.replace}>
+  {({ status, error }) => status === 'error' ? <p>Sign in failed: {error}</p> : <Spinner />}
+</OAuthCallback>
+```
+
+Props (all optional): `redirectTo` (default `'/'`, `null` to stay), `navigate` (default `window.location.replace`),
+`onComplete(outcome)`, plus every `completeOAuthPopup()` option. `status` is one of `'processing'`, `'delivered'`
+(popup, closing), `'redirecting'`, `'error'`, `'idle'`. Mount it inside `<AuthProvider>` so the redirect fallback can
+sign in in place.
+
 
 #### **PermissionGate**
 
@@ -2567,7 +2662,7 @@ app.config['RATELIMIT_DEFAULT'] = '50000 per day; 5000 per hour'
 **Email Settings:**
 ```python
 # Email delivery is handled by your app via hooks (see Email Hooks section)
-# The library generates tokens and URLs — you send the emails
+# The library generates tokens and URLs; you send the emails
 app.config['FRONTEND_URL'] = 'https://yourapp.com'  # Used to build verification/reset URLs
 ```
 

@@ -41,7 +41,8 @@ export interface AsyncStorageInterface {
   getItem(key: string): Promise<string | null>;
   setItem(key: string, value: string): Promise<void>;
   removeItem(key: string): Promise<void>;
-  multiRemove(keys: string[]): Promise<void>;
+  /** Optional: used when present, otherwise keys are removed one by one. */
+  multiRemove?(keys: string[]): Promise<void>;
 }
 
 /**
@@ -93,15 +94,20 @@ export class AsyncStorageAdapter implements StorageAdapter {
    * Clear all auth-related items from AsyncStorage
    */
   async clear(): Promise<void> {
-    try {
-      await this.storage.multiRemove([
-        STORAGE_KEYS.ACCESS_TOKEN,
-        STORAGE_KEYS.REFRESH_TOKEN,
-        STORAGE_KEYS.COOKIES_BLOCKED,
-      ]);
-    } catch (error) {
-      console.error('[AsyncStorageAdapter] Failed to clear storage:', error);
+    const keys = [
+      STORAGE_KEYS.ACCESS_TOKEN,
+      STORAGE_KEYS.REFRESH_TOKEN,
+      STORAGE_KEYS.COOKIES_BLOCKED,
+    ];
+    if (typeof this.storage.multiRemove === 'function') {
+      try {
+        await this.storage.multiRemove(keys);
+        return;
+      } catch (error) {
+        console.error('[AsyncStorageAdapter] multiRemove failed, removing keys individually:', error);
+      }
     }
+    await Promise.all(keys.map((key) => this.removeItem(key)));
   }
 }
 

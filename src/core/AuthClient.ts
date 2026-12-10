@@ -12,8 +12,18 @@ import type {
   AuthTokens,
   UpdateUserData,
   AuthEndpoints,
+  OAuthProvidersResponse,
 } from './types';
 import { TokenStorage } from './TokenStorage';
+import { getOAuthGlobalState } from './oauthChannel';
+
+/**
+ * Why the most recent refresh attempt failed. Only 'rejected' means the
+ * backend actually refused the refresh token (tokens are cleared); the
+ * other outcomes are transient and keep stored tokens so a later attempt
+ * can still succeed.
+ */
+export type RefreshFailureReason = 'rejected' | 'no_refresh_token' | 'network' | 'server' | 'superseded';
 
 /**
  * Default API endpoints
@@ -36,6 +46,8 @@ const DEFAULT_ENDPOINTS: AuthEndpoints = {
   verifyMfa: '/verify-mfa',
   changeEmail: '/change-email',
   deleteAccount: '/delete-account',
+  oauthExchange: '/oauth/exchange',
+  oauthProviders: '/oauth/providers',
 };
 
 /**
@@ -47,6 +59,13 @@ export class AuthClient {
   private endpoints: AuthEndpoints;
   private refreshPromise: Promise<boolean> | null = null;
   private refreshTimeoutId: ReturnType<typeof setTimeout> | null = null;
+  // Bumped by cleanup() (logout, account deletion). A refresh that was
+  // already in flight when the session ended compares against this after
+  // its network round-trip and discards its result instead of writing
+  // fresh tokens back into storage, which would silently log the user
+  // back in on the next page load.
+  private sessionGeneration = 0;
+  private lastRefreshFailure: RefreshFailureReason | null = null;
 
   // Cross-tab refresh coordination. `refreshPromise` above only dedupes
   // concurrent calls WITHIN one AuthClient instance - each browser tab
@@ -358,12 +377,14 @@ export class AuthClient {
     return new Promise((resolve) => {
       let settled = false;
       let timeoutId: ReturnType<typeof setTimeout>;
+      let pollId: ReturnType<typeof setInterval>;
 
       const finish = () => {
         if (settled) return;
         settled = true;
         window.removeEventListener('storage', onStorage);
         clearTimeout(timeoutId);
+        clearInterval(pollId);
         resolve(true);
       };
 
@@ -376,6 +397,23 @@ export class AuthClient {
         }
       };
       window.addEventListener('storage', onStorage);
+
+      // The other tab can release its lock between our failed acquire and
+      // the listener above being attached, and some browsers drop storage
+      // events entirely; without this poll that case waited the full TTL.
+      pollId = setInterval(() => {
+        try {
+          const raw = window.localStorage.getItem(AuthClient.REFRESH_LOCK_KEY);
+          if (!raw) {
+            finish();
+            return;
+          }
+          const existing = JSON.parse(raw) as { ts: number };
+          if (Date.now() - existing.ts >= AuthClient.REFRESH_LOCK_TTL_MS) finish();
+        } catch {
+          finish();
+        }
+      }, 200);
 
       timeoutId = setTimeout(finish, AuthClient.REFRESH_LOCK_TTL_MS);
     });
@@ -421,11 +459,12 @@ export class AuthClient {
         // Retry the original request (but don't retry again to avoid infinite loop)
         return this.request<T>(endpoint, options, includeAuth, false);
       } else {
-        // Refresh failed - token is truly invalid or refresh token expired
+        // Refresh failed. _performRefresh already cleared stored tokens if
+        // (and only if) the backend rejected the refresh token; a network
+        // blip or 5xx during refresh must not wipe a still-valid session.
         if (this.config.debug) {
-          console.error('[AuthClient] Refresh failed, clearing tokens');
+          console.error('[AuthClient] Refresh failed:', this.lastRefreshFailure);
         }
-        await this.storage.clearTokens();
         throw new Error(`Authentication failed (401): Invalid or expired token`);
       }
     }
@@ -629,7 +668,7 @@ export class AuthClient {
         headers['Authorization'] = `Bearer ${accessToken}`;
       }
     }
-    // Do NOT set Content-Type — browser sets multipart boundary automatically
+    // Do NOT set Content-Type; the browser sets multipart boundary automatically
     const response = await fetch(url, {
       method: 'POST',
       headers,
@@ -721,16 +760,52 @@ export class AuthClient {
       if (this.config.debug) {
         console.log('[AuthClient] Another tab is refreshing, waiting for it instead of racing...');
       }
-      return this.waitForOtherTabRefresh();
+      // Shared like a real refresh, so concurrent callers in this tab wait
+      // on one listener instead of each attaching their own.
+      const waiting = this.waitForOtherTabRefresh().then(async (result) => {
+        // The other tab refreshed the shared tokens; this tab's proactive
+        // timer already fired (that may be what brought us here), so
+        // without rescheduling from the new token this tab would stop
+        // refreshing proactively for good.
+        await this.rescheduleFromStoredToken();
+        return result;
+      });
+      this.refreshPromise = waiting;
+      try {
+        return await waiting;
+      } finally {
+        if (this.refreshPromise === waiting) this.refreshPromise = null;
+      }
     }
 
-    this.refreshPromise = this._performRefresh();
+    const performing = this._performRefresh();
+    this.refreshPromise = performing;
     try {
-      const result = await this.refreshPromise;
+      const result = await performing;
       return result;
     } finally {
-      this.refreshPromise = null;
+      if (this.refreshPromise === performing) this.refreshPromise = null;
       this.releaseRefreshLock();
+    }
+  }
+
+  /**
+   * Why the last refresh failed, or null if it succeeded. Lets callers
+   * tell "session is gone" (`'rejected'`) apart from transient failures
+   * where stored tokens are still good.
+   */
+  getLastRefreshFailure(): RefreshFailureReason | null {
+    return this.lastRefreshFailure;
+  }
+
+  private async rescheduleFromStoredToken(): Promise<void> {
+    if (!this.config.enableProactiveRefresh) return;
+    try {
+      if (!(await this.storage.shouldUseLocalStorage())) return;
+      const token = await this.storage.getAccessToken();
+      if (token) this.scheduleTokenRefresh(token);
+    } catch {
+      // Best effort; the reactive 401 path still recovers.
     }
   }
 
@@ -738,6 +813,15 @@ export class AuthClient {
    * Internal refresh implementation
    */
   private async _performRefresh(): Promise<boolean> {
+    const generation = this.sessionGeneration;
+    const superseded = () => {
+      if (generation === this.sessionGeneration) return false;
+      if (this.config.debug) {
+        console.log('[AuthClient] Session ended while refresh was in flight; discarding result');
+      }
+      this.lastRefreshFailure = 'superseded';
+      return true;
+    };
     try {
       const usingLocalStorage = await this.storage.shouldUseLocalStorage();
       const headers: Record<string, string> = {
@@ -752,6 +836,7 @@ export class AuthClient {
           if (this.config.debug) {
             console.warn('[AuthClient] No refresh token found in localStorage');
           }
+          this.lastRefreshFailure = 'no_refresh_token';
           return false;
         }
       }
@@ -763,17 +848,28 @@ export class AuthClient {
         headers,
       });
 
+      if (superseded()) return false;
+
       if (!response.ok) {
         if (this.config.debug) {
           console.warn(`[AuthClient] Refresh failed with status ${response.status}`);
         }
-        // Clear tokens if refresh fails (corrupted or expired refresh token)
-        await this.storage.clearTokens();
         this.clearRefreshSchedule();
+        // Only a definitive rejection of the refresh token ends the
+        // session. A 5xx (backend restarting, DB blip) is transient:
+        // wiping stored tokens on it logged users out for good over a
+        // momentary outage.
+        if ([400, 401, 403, 422].includes(response.status)) {
+          this.lastRefreshFailure = 'rejected';
+          await this.storage.clearTokens();
+        } else {
+          this.lastRefreshFailure = 'server';
+        }
         return false;
       }
 
       const data = await response.json();
+      if (superseded()) return false;
 
       // Update tokens if in localStorage mode
       if (data.access_token && data.refresh_token && usingLocalStorage) {
@@ -790,16 +886,61 @@ export class AuthClient {
         console.log('[AuthClient] Token refresh successful');
       }
 
+      this.lastRefreshFailure = null;
       return true;
     } catch (error) {
       if (this.config.debug) {
         console.error('[AuthClient] Token refresh failed:', error);
       }
-      // Clear tokens on error
-      await this.storage.clearTokens();
+      // A thrown fetch is a network failure (offline, DNS, CORS), not a
+      // verdict on the refresh token. Keep stored tokens so the session
+      // survives the blip; only the schedule is stopped.
+      this.lastRefreshFailure = superseded() ? 'superseded' : 'network';
       this.clearRefreshSchedule();
       return false;
     }
+  }
+
+  /**
+   * Exchange a single-use `oauth_code` (backend AUTHSVC_OAUTH_TOKEN_TRANSPORT
+   * = 'code') for a session. Returns the same shape as login(): tokens in
+   * the body when the backend's delivery mode puts them there, otherwise
+   * httpOnly cookies are set and only `user` comes back.
+   *
+   * The code is single-use, so duplicate calls with the same code (React
+   * StrictMode double effects, two AuthProvider instances, the popup and
+   * redirect paths racing) share one request instead of the second one
+   * failing with invalid_or_expired_code and clobbering the first's result.
+   */
+  exchangeOAuthCode(code: string): Promise<AuthResponse> {
+    const exchanges = getOAuthGlobalState().exchanges;
+    const key = `${this.getUrl(this.endpoints.oauthExchange)}|${code}`;
+    const existing = exchanges.get(key);
+    if (existing) return existing;
+
+    const pending = this.request<AuthResponse>(this.endpoints.oauthExchange, {
+      method: 'POST',
+      body: JSON.stringify({ code }),
+    });
+    exchanges.set(key, pending);
+    // Keep a settled entry around briefly so a late duplicate call gets the
+    // same answer, then drop it so the map does not grow without bound.
+    const forget = () => {
+      const timer: any = setTimeout(() => {
+        if (exchanges.get(key) === pending) exchanges.delete(key);
+      }, 60_000);
+      timer?.unref?.();
+    };
+    pending.then(forget, forget);
+    return pending;
+  }
+
+  /**
+   * Which OAuth providers the backend has configured
+   * (GET {apiPrefix}/oauth/providers, flask-headless-auth >= 0.3.0).
+   */
+  async getOAuthProviders(): Promise<OAuthProvidersResponse> {
+    return this.request<OAuthProvidersResponse>(this.endpoints.oauthProviders, { method: 'GET' });
   }
 
   /**
@@ -845,8 +986,10 @@ export class AuthClient {
    * Cleanup on logout
    */
   async cleanup(): Promise<void> {
+    this.sessionGeneration++;
     this.clearRefreshSchedule();
     this.refreshPromise = null;
+    this.releaseRefreshLock();
   }
 }
 

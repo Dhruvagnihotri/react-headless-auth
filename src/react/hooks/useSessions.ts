@@ -87,7 +87,7 @@ export function useSessions(config?: UseSessionsConfig): UseSessionsReturn {
     return headers;
   }, [getAccessToken]);
 
-  // Determine audit URL prefix — derive from AuthProvider config if available
+  // Determine audit URL prefix: derive from AuthProvider config if available
   const apiBase = authContext.config?.apiBaseUrl || '';
   const derivedAuditPrefix = authContext.config?.audit?.auditPrefix
     || authContext.config?.apiPrefix?.replace(/\/auth$/, '/audit')

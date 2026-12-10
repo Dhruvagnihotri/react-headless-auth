@@ -56,7 +56,7 @@ export function useRole(): UseRoleReturn {
     if (user.role && typeof user.role === 'object') return user.role;
     const id = user.role_id ?? undefined;
     const name = (user as any).role_name ?? undefined;
-    if (id || name) return { id, name };
+    if (id !== undefined || name) return { id, name };
     return null;
   }, [user]);
   
@@ -64,9 +64,18 @@ export function useRole(): UseRoleReturn {
   const roleName = (user as any)?.role_name ?? user?.role?.name ?? null;
   
   // Permissions come from user.permissions (populated by backend JWT claims or /me endpoint)
+  // Falls back to the nested role's permission objects when the backend
+  // sends { role: { permissions: [{ name }] } } without a flat list.
   const permissions = useMemo(() => {
     if (!user) return [];
-    return user.permissions ?? [];
+    if (Array.isArray(user.permissions)) return user.permissions;
+    const nested = user.role && typeof user.role === 'object' ? user.role.permissions : undefined;
+    if (Array.isArray(nested)) {
+      return nested
+        .map((p: any) => (typeof p === 'string' ? p : p?.name))
+        .filter((name: unknown): name is string => typeof name === 'string');
+    }
+    return [];
   }, [user]);
   
   // Permission set for O(1) lookups

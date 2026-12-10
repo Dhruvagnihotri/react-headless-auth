@@ -3,7 +3,7 @@
  */
 
 import { createContext } from 'react';
-import type { User, AuthConfig } from '../core/types';
+import type { User, AuthConfig, OAuthProvidersResponse } from '../core/types';
 
 export interface AuthContextValue {
   // State
@@ -53,6 +53,17 @@ export interface AuthContextValue {
    * ```
    */
   getAccessToken: (options?: { forceRefresh?: boolean }) => Promise<string | null>;
+
+  /**
+   * Error code from the most recent full-page OAuth redirect return
+   * (`?error=` from the backend, or a failed code exchange), or null.
+   * Popup logins report errors through their returned promise instead.
+   */
+  oauthError: string | null;
+  /** Reset `oauthError` to null (e.g. after showing it). */
+  clearOAuthError: () => void;
+  /** GET {apiPrefix}/oauth/providers (flask-headless-auth >= 0.3.0). */
+  getOAuthProviders: () => Promise<OAuthProvidersResponse>;
 }
 
 export const AuthContext = createContext<AuthContextValue | undefined>(undefined);
