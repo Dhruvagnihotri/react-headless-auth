@@ -15,10 +15,12 @@
  * ```
  *
  * In a popup it scrubs the URL, delivers the result to the opener over
- * postMessage, BroadcastChannel and localStorage, and closes itself. If the
- * page was reached by a full-page redirect instead (no popup nonce, no
- * opener), the result is handed to the surrounding <AuthProvider>, and once
- * it has finished signing in the user is sent to `redirectTo`.
+ * localStorage, BroadcastChannel and postMessage, and closes itself. If the
+ * page was reached by a full-page redirect this tab started (the nonce
+ * matches), the result is handed to the surrounding <AuthProvider>, and
+ * once it has finished signing in the user is sent to the login's
+ * `returnTo` (or `redirectTo`). A result without a nonce is dropped and
+ * shown as an error.
  */
 
 import React, { ReactNode, useContext, useEffect, useLayoutEffect, useRef, useState } from 'react';
@@ -28,6 +30,7 @@ import {
   type CompleteOAuthPopupOptions,
   type CompleteOAuthPopupResult,
 } from '../../core/completeOAuthPopup';
+import { getOAuthGlobalState, sanitizeReturnTo } from '../../core/oauthChannel';
 
 // useLayoutEffect so the URL is scrubbed before any parent's passive
 // effects run (analytics providers typically initialise there); plain
@@ -37,8 +40,9 @@ const useIsomorphicLayoutEffect = typeof window !== 'undefined' ? useLayoutEffec
 export interface UseOAuthCallbackOptions extends CompleteOAuthPopupOptions {
   /**
    * Where to go after an in-place (full-page redirect) completion, once
-   * AuthProvider has finished. Default '/'. Pass null to stay on the page.
-   * Only used when an AuthProvider is mounted above this component.
+   * AuthProvider has finished. Default '/'. The `returnTo` the login was
+   * started with takes precedence. Pass null to stay on the page. Only
+   * used when an AuthProvider is mounted above this component.
    */
   redirectTo?: string | null;
   /** Navigation function. Default: window.location.replace. Pass your router's replace for a soft navigation. */
@@ -54,8 +58,10 @@ export type OAuthCallbackStatus =
   | 'delivered'
   /** Redirect flow: signed in, navigating to `redirectTo`. */
   | 'redirecting'
-  /** The provider or the backend reported an error. */
+  /** The provider or the backend reported an error (or the result was rejected for a missing nonce). */
   | 'error'
+  /** Redirect flow: the account needs a second factor; render your MFA form (useAuth().verifyMfa). */
+  | 'mfa_required'
   /** Nothing to do (no OAuth parameters, and no AuthProvider to defer to). */
   | 'idle';
 
@@ -79,12 +85,19 @@ export function useOAuthCallback(options: UseOAuthCallbackOptions = {}): UseOAut
     // completeOAuthPopup is itself idempotent per page load, so a
     // remounted instance gets the same outcome without re-delivering.
     const result = completeOAuthPopup(optionsRef.current);
+    if (result.mode === 'redirect') {
+      // This page navigates once AuthProvider is done; AuthProvider must
+      // not navigate as well.
+      const pending = getOAuthGlobalState().pendingRedirect;
+      if (pending) pending.navigationHandled = true;
+    }
     setOutcome(result);
     optionsRef.current.onComplete?.(result);
   }, []);
 
   const authLoading = auth?.loading ?? false;
   const authError = auth?.oauthError ?? null;
+  const authMfa = auth?.mfaPending ?? null;
 
   let status: OAuthCallbackStatus = 'processing';
   let error: string | null = null;
@@ -101,6 +114,11 @@ export function useOAuthCallback(options: UseOAuthCallbackOptions = {}): UseOAut
     } else if (outcome.mode === 'redirect' && authError) {
       status = 'error';
       error = authError;
+    } else if (outcome.mode === 'redirect' && authMfa) {
+      status = 'mfa_required';
+    } else if (outcome.mode === 'redirect' && !auth.isAuthenticated) {
+      status = 'error';
+      error = 'oauth_session_failed';
     } else {
       status = 'redirecting';
     }
@@ -110,13 +128,14 @@ export function useOAuthCallback(options: UseOAuthCallbackOptions = {}): UseOAut
     if (status !== 'redirecting' || navigated.current) return;
     const { redirectTo = '/', navigate } = optionsRef.current;
     if (redirectTo === null) return;
+    const target = sanitizeReturnTo(outcome?.returnTo) ?? redirectTo;
     navigated.current = true;
     if (navigate) {
-      navigate(redirectTo);
+      navigate(target);
     } else if (typeof window !== 'undefined' && window.location) {
-      window.location.replace(redirectTo);
+      window.location.replace(target);
     }
-  }, [status]);
+  }, [status, outcome]);
 
   return { status, error, outcome };
 }
@@ -132,6 +151,7 @@ const MESSAGES: Record<OAuthCallbackStatus, string> = {
   delivered: 'Sign-in complete. You can close this window.',
   redirecting: 'Signed in. Redirecting…',
   error: 'Sign in failed.',
+  mfa_required: 'Enter your verification code to finish signing in.',
   idle: 'Nothing to complete here.',
 };
 

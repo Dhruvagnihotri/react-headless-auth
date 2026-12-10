@@ -8,15 +8,23 @@
  * 1. Parse the URL (fragment, query, oauth_code, error, oauth_nonce).
  * 2. Scrub every one of those from window.location via
  *    history.replaceState, synchronously, before anything else can run.
- * 3. Deliver the result over every available channel: window.opener
- *    (postMessage to our own origin), a BroadcastChannel, and a
- *    nonce-namespaced localStorage entry with a short expiry. Any one of
- *    them reaching the opener is enough; the opener accepts the first.
+ * 3. Deliver the result over every available channel: a nonce-namespaced
+ *    localStorage entry with a short expiry (written FIRST, so the opener's
+ *    cleanup, which runs as soon as any channel lands, always comes after
+ *    the write), a BroadcastChannel, and window.opener (postMessage to our
+ *    own origin). Any one of them reaching the opener is enough; the
+ *    opener accepts the first.
  * 4. Try to close the popup.
  *
- * With no nonce and no opener this is a full-page redirect flow, not a
- * popup: nothing is delivered, and the parsed result is returned (and
- * handed to AuthProvider on this page) so the caller completes in place.
+ * Which flow this is depends on the nonce:
+ * - nonce matches a full-page redirect this tab started: 'redirect' mode.
+ *   Nothing is delivered; the result is handed to AuthProvider on this page.
+ * - any other nonce: 'popup' mode. The opener only accepts the nonce it
+ *   generated, so a forged URL reaches nobody.
+ * - no nonce: 'rejected'. Every flow the library starts carries a nonce, so
+ *   a nonce-less callback URL carrying tokens or a code is either a login
+ *   CSRF attempt or a flow started outside the library. Nothing is
+ *   delivered (a bare provider error is still passed to an opener).
  */
 
 import {
@@ -25,8 +33,11 @@ import {
   OAUTH_STORAGE_PREFIX,
   OAUTH_RESULT_TTL_MS,
   type OAuthPopupMessage,
+  clearPendingOAuthRedirects,
+  consumeOAuthRedirect,
   gcStoredOAuthResults,
   getOAuthGlobalState,
+  hasPendingOAuthRedirect,
   openBroadcastChannel,
   writeStoredOAuthResult,
 } from './oauthChannel';
@@ -55,8 +66,10 @@ export interface CompleteOAuthPopupOptions {
 export type OAuthCallbackMode =
   /** Popup callback: result delivered to the opener. */
   | 'popup'
-  /** Full-page redirect: no opener and no nonce. Complete in place. */
+  /** Full-page redirect started by this tab (nonce matched). Complete in place. */
   | 'redirect'
+  /** The URL carried a result without a nonce; it was scrubbed and dropped. */
+  | 'rejected'
   /** No OAuth parameters on this URL. */
   | 'none';
 
@@ -71,6 +84,8 @@ export interface CompleteOAuthPopupResult {
   delivered: { opener: boolean; broadcast: boolean; storage: boolean };
   /** True if window.close() was scheduled. */
   closing: boolean;
+  /** Redirect mode: the same-origin path the login was started with, if any. */
+  returnTo?: string | null;
 }
 
 function buildMessage(type: string, nonce: string | null, result: OAuthUrlResult): OAuthPopupMessage {
@@ -83,6 +98,8 @@ function buildMessage(type: string, nonce: string | null, result: OAuthUrlResult
       return { ...base, oauth_code: result.code };
     case 'error':
       return { ...base, error: result.error };
+    case 'mfa':
+      return { ...base, mfa_required: true, mfa_ticket: result.ticket };
     default:
       return { ...base, session: 'cookie' };
   }
@@ -150,22 +167,75 @@ export function completeOAuthPopup(options: CompleteOAuthPopupOptions = {}): Com
   const { nonce, result } = parsed;
   const opener = getOpener();
 
-  if (!nonce && !opener) {
-    // Full-page redirect flow. Hand the result to AuthProvider (if it is
-    // mounted on this page it picks this up in its init effect) and let the
-    // caller complete in place.
-    if (result.kind !== 'none') {
-      state.pendingRedirect = { result, at: Date.now() };
+  if (nonce) {
+    const pending = consumeOAuthRedirect(nonce);
+    if (pending) {
+      // Full-page redirect this tab started. Hand the result (kind 'none'
+      // means cookie-only delivery) to AuthProvider; it picks it up in its
+      // init effect, and the caller completes in place.
+      state.pendingRedirect = { result, at: Date.now(), returnTo: pending.returnTo ?? null };
+      const outcome: CompleteOAuthPopupResult = { ...none, mode: 'redirect', nonce, result, returnTo: pending.returnTo ?? null };
+      state.lastCallback = outcome;
+      return outcome;
     }
-    const outcome: CompleteOAuthPopupResult = { ...none, mode: result.kind === 'none' ? 'none' : 'redirect', result };
+  } else {
+    if (result.kind === 'error' && hasPendingOAuthRedirect()) {
+      // The backend could not tie the error to our redirect_uri (for
+      // example an invalid state), so it came back without the nonce. An
+      // error carries no credentials, so surfacing it is safe.
+      clearPendingOAuthRedirects();
+      state.pendingRedirect = { result, at: Date.now(), returnTo: null };
+      const outcome: CompleteOAuthPopupResult = { ...none, mode: 'redirect', result };
+      state.lastCallback = outcome;
+      return outcome;
+    }
+    // A nonce-less result. Never deliver credentials without a nonce; an
+    // error is passed to the opener (legacy shape) so a popup does not hang.
+    const origin = getOrigin();
+    let deliveredToOpener = false;
+    if (result.kind === 'error' && opener && origin) {
+      try {
+        opener.postMessage(buildMessage(messageType, null, result), origin);
+        deliveredToOpener = true;
+      } catch {
+        // Ignore.
+      }
+    }
+    const outcome: CompleteOAuthPopupResult = {
+      ...none,
+      mode: 'rejected',
+      result: result.kind === 'error' ? result : { kind: 'error', error: 'oauth_nonce_missing' },
+      delivered: { opener: deliveredToOpener, broadcast: false, storage: false },
+    };
     state.lastCallback = outcome;
     return outcome;
   }
 
-  // 3: deliver on every channel.
+  // 3: deliver on every channel. localStorage first: the opener removes the
+  // entry as soon as the first channel lands, so writing it last let that
+  // removal run before the write and left the result (possibly tokens)
+  // sitting in localStorage until expiry.
   const message = buildMessage(messageType, nonce, result);
   const delivered = { opener: false, broadcast: false, storage: false };
   const origin = getOrigin();
+
+  gcStoredOAuthResults(storageKeyPrefix);
+  delivered.storage = writeStoredOAuthResult(nonce, message, storageKeyPrefix, storageTtlMs);
+
+  const channel = openBroadcastChannel(channelName);
+  if (channel) {
+    try {
+      channel.postMessage(message);
+      delivered.broadcast = true;
+    } catch {
+      // Ignore; localStorage still covers it.
+    }
+    try {
+      channel.close();
+    } catch {
+      // Ignore.
+    }
+  }
 
   if (opener && origin) {
     try {
@@ -174,27 +244,6 @@ export function completeOAuthPopup(options: CompleteOAuthPopupOptions = {}): Com
     } catch {
       // Opener navigated away or is cross-origin now; other channels cover it.
     }
-  }
-
-  // The BroadcastChannel and localStorage channels require a nonce: without
-  // one the opener cannot tell this result apart from any other attempt.
-  if (nonce) {
-    const channel = openBroadcastChannel(channelName);
-    if (channel) {
-      try {
-        channel.postMessage(message);
-        delivered.broadcast = true;
-      } catch {
-        // Ignore; localStorage still covers it.
-      }
-      try {
-        channel.close();
-      } catch {
-        // Ignore.
-      }
-    }
-    gcStoredOAuthResults(storageKeyPrefix);
-    delivered.storage = writeStoredOAuthResult(nonce, message, storageKeyPrefix, storageTtlMs);
   }
 
   // 4: close.

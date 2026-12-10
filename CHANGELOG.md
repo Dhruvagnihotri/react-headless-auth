@@ -3,6 +3,7 @@
 ## 1.3.0
 
 ### Added
+- `AuthClient.establishSession(response)`: persists a login, signup, `/verify-mfa` or `/oauth/exchange` response and schedules proactive refresh, for use without `<AuthProvider>` (vanilla JS, workers, other frameworks). `login()` and friends only make the request. Returns `'session'`, `'mfa_required'` or `'none'`.
 - `completeOAuthPopup()` (core) plus `<OAuthCallback />` and `useOAuthCallback()` (React): a library-owned OAuth
   callback page. It scrubs tokens, codes and errors from the URL before anything else runs, then delivers the result
   over `window.opener.postMessage`, a `BroadcastChannel` and a nonce-namespaced `localStorage` entry, and closes the popup.
@@ -16,7 +17,28 @@
 - `AuthClient.getOAuthProviders()` (`GET /oauth/providers`), `AuthClient.getLastRefreshFailure()`.
 - `useAuth()`: `oauthError`, `clearOAuthError()`, `getOAuthProviders()`.
 - New endpoint config keys `oauthExchange` and `oauthProviders`.
-- Logout is broadcast to other tabs of the same origin.
+- Logout is broadcast to other tabs of the same origin, and login is too (other tabs re-check their session).
+- `AuthError` (`status`, `code`, `details`) thrown by every AuthClient call, built from the server's `code` /
+  `error_code` / `error` and `message` / `msg` / `error`; `isAuthError()`.
+- MFA ticket flow (flask-headless-auth 0.3.0): `useAuth().mfaPending`, `verifyMfa(code)`, `cancelMfa()`,
+  `AuthClient.verifyMfa({ token, mfaTicket, email? })`, hook `onMfaRequired`. login(), signup(), the popup helpers and
+  redirect returns report `{ success: false, mfaRequired: true, mfaTicket }`. OAuth results carrying
+  `mfa_required` + `mfa_ticket` (URL, popup message, or `/oauth/exchange` response) are handled.
+- Proactive refresh from `expires_in` / `access_token_expires_at` (0.3.0 sends them in every delivery mode, including
+  cookies only): `AuthClient.scheduleRefreshFromResponse()`, `ensureRefreshScheduled()`, `hasRefreshScheduled()`.
+  `tokenRefreshInterval` (previously dead config) is the fallback when the lifetime is unknown.
+- `AuthClient.dispose()` / `activate()` / `isActive()`, `checkAuthDetailed()`, `getUser({ skipRefresh })`,
+  `getOAuthLoginPath()`, `getLogger()`; `MAX_TIMEOUT_MS`.
+- Any OAuth provider id: `loginWithProvider(provider, { returnTo, params })`,
+  `loginWithProviderPopup(provider, { callbackPath, params, fallbackToRedirect })`, endpoint template
+  `endpoints.oauthLogin` (default `/login/{provider}`). googleLogin* / microsoftLogin* remain.
+- Hooks `onLogout({ source: 'local' | 'remote' | 'expired' })` and `onSessionExpired`; `afterLogout` receives `{ source }`.
+- Config `storageNamespace`, `logger`, and `logLevel: 'silent'`.
+- `AuthProvider` prop `navigate`; generics `AuthProvider<TUser>`, `useAuth<TUser>()`, `AuthClient<TUser>`,
+  `HookHandlers<TUser>`; typed `storageAdapter`.
+- `waitForPopupResult` options `signal` and `onMfa`; its handlers may return a `PopupResult`.
+- `rememberOAuthRedirect()` and `sanitizeReturnTo()` exports; `completeOAuthPopup()` mode `'rejected'` and `returnTo`;
+  `<OAuthCallback />` status `'mfa_required'`.
 
 ### Fixed
 - Redirect-flow OAuth tokens are scrubbed from the URL synchronously, before any await (they used to survive an
@@ -38,3 +60,50 @@
   `AsyncStorageAdapter` works without `multiRemove`.
 - `useUser().isLoading` now reflects the auth check (it was `user === null`, so signed-out visitors were "loading" forever).
 - `useRole` falls back to `user.role.permissions` and treats `role_id: 0` as a role.
+- Login CSRF: URL results (`?access_token=`, `#access_token=`, `?oauth_code=`, MFA tickets) were accepted on any page.
+  Every OAuth start now carries an `oauth_nonce` (popup and redirect; redirect nonces are kept in sessionStorage) and
+  URL results are accepted only when the nonce matches. Non-matching results are scrubbed and ignored.
+- `verifyMfa` sent the code as `mfa_token`, which the server rejects; it now sends `token` (plus `mfa_ticket`), and
+  completes cookie-mode sessions (it used to finish only when tokens were in the body).
+- `login()` / `signup()` reported success with no session and fired `afterLogin` / `afterSignup` with `user` undefined.
+- Proactive refresh never ran in the default cookie setup (no readable token), and a cookie-mode refresh response
+  ended the chain.
+- Timer delays above 2^31-1 ms (a token living longer than ~24.8 days) fired after ~1 ms and looped; every delay is
+  now clamped.
+- Unmounting AuthProvider (or rebuilding its client) left a live refresh chain: an in-flight refresh re-armed its timer.
+- `waitForPopupResult` accepted `message` events from any same-origin window. It now requires `event.source` to be
+  the popup; legacy nonce-less messages additionally need the expected origin.
+- The popup callback page broadcast before writing localStorage, so the opener could remove the entry before the
+  write landed and leave the result (possibly tokens) behind. Storage is written first, the opener removes the entry
+  again after a second, and stale entries are collected when AuthProvider mounts.
+- `'use client'` was on every bundle including `./core` and `./native`; only the main entry has it now. All entries are
+  built together with code splitting, so `AuthClient` from `.` and `./core` is the same class.
+- Starting a second popup login left the first promise pending for five minutes; it now resolves `popup_superseded`.
+- The popup-blocked fallback dropped `customParams`; `googleLogin('/dashboard')` never navigated to `/dashboard`.
+- An anonymous page load made two `/token/refresh` calls; a body-only bearer login spent a pointless cookie refresh
+  first; a tab waiting on another tab's refresh reported success without checking (it now reads the other tab's
+  published outcome, or the stored token, and refreshes itself if neither tells it anything).
+- Cross-tab logout fired no hooks in the other tabs.
+- Debug logging printed request options including plaintext passwords; request bodies are now redacted.
+- `logLevel` was ignored and AuthProvider logged with unconditional `console.log`.
+- An inline `hooks={{...}}` or `storageAdapter={new ...}` rebuilt internals every render; the context value is memoized.
+- package.json `exports` pointed both `import` and `require` types at `.d.ts`; ESM now gets `.d.mts`.
+
+### Changed (upgrade notes)
+- Requires flask-headless-auth 0.3.0 for MFA tickets and `expires_in`, but degrades gracefully on 0.2.x (email-based
+  MFA verification; `tokenRefreshInterval` for cookie-mode proactive refresh).
+- OAuth started outside the library (hand-built `/login/<provider>` links) no longer completes: the result has no
+  nonce. Use `googleLogin()`, `loginWithProvider()` or the popup helpers.
+- Hand-written callback pages should switch to `<OAuthCallback />`. The legacy nonce-less `oauth-tokens` message is
+  still accepted from inside the popup (same origin, `event.source === popup`), but the "no opener, redirect to
+  `/?access_token=`" fallback is rejected.
+- `googleLogin(path)` / `microsoftLogin(path)` no longer add `?redirect=path`; the library navigates to `path` after the
+  login completes (`navigate` prop for router navigation; same-origin relative paths only).
+- `login()` and `signup()` return `success: false` with `code: 'session_not_established'` when no session results;
+  signup adds `accountCreated`. Hooks fire only on success, with the loaded user.
+- `AuthClient` errors are `AuthError` and `.message` is the server's human message (was `Request failed (status): ...`).
+- Default `logLevel: 'warn'` is honoured, so informational console output is gone.
+- The no-expiry fallback refresh delay is `tokenRefreshInterval` (default 55 min) instead of a hard-coded 50 min.
+- `react-dom` is an optional peer dependency; `sideEffects: false`.
+- Deprecated (never read by the library): `enableGoogle`, `enableMicrosoft`, `googleClientId`, `microsoftClientId`,
+  `enablePostHog`, `posthogApiKey`. The "googleClientId not provided" warnings are removed.

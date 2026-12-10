@@ -19,10 +19,18 @@ import {
 export interface PopupResult {
   success: boolean;
   error?: string;
+  /** The account needs a second factor; no session exists yet. */
+  mfaRequired?: boolean;
+  mfaTicket?: string;
 }
 
+/** Largest delay setTimeout honours (larger values fire after ~1 ms). */
+const MAX_TIMEOUT_MS = 2_147_483_647;
+const clamp = (ms: number) => (Number.isFinite(ms) ? Math.min(MAX_TIMEOUT_MS, Math.max(0, ms)) : MAX_TIMEOUT_MS);
+
 /** Minimal shape actually used - accepts the real `Window` returned by
- * `window.open`, or a test double with just these two members. */
+ * `window.open`, or a test double with just these two members. `message`
+ * events are only accepted when `event.source` is this object. */
 export interface PopupHandle {
   readonly closed: boolean;
   close: () => void;
@@ -32,11 +40,20 @@ export interface WaitForPopupOptions {
   popup: PopupHandle;
   expectedOrigin: string;
   messageType: string;
-  onTokens: (tokens: { access_token: string; refresh_token: string }) => Promise<void>;
+  /**
+   * Handlers for each result kind. Resolve (or return a PopupResult to
+   * override the default `{ success: true }`, e.g. for an MFA challenge
+   * found in the exchange response); throw to report failure.
+   */
+  onTokens: (tokens: { access_token: string; refresh_token: string }) => Promise<void | PopupResult>;
   /** Called with a single-use `oauth_code` (backend transport 'code'). */
-  onCode?: (code: string) => Promise<void>;
+  onCode?: (code: string) => Promise<void | PopupResult>;
   /** Called when the backend delivered cookies only (no tokens in the URL). */
-  onCookieSession?: () => Promise<void>;
+  onCookieSession?: () => Promise<void | PopupResult>;
+  /** Called when the popup reports `mfa_required` with a ticket. The promise then resolves `{ success: false, mfaRequired: true, mfaTicket }`. */
+  onMfa?: (ticket: string) => void | Promise<void>;
+  /** Abort to stop waiting; resolves `{ success: false, error }` with `signal.reason` when it is a string, else 'popup_cancelled'. */
+  signal?: AbortSignal;
   /**
    * The nonce appended to this attempt's callback URL. When set, results
    * on the BroadcastChannel and localStorage channels are accepted only if
@@ -48,8 +65,11 @@ export interface WaitForPopupOptions {
   /**
    * Accept nonce-less `message` events (from a hand-written callback page
    * that predates the nonce) when `nonce` is set. Default true, so
-   * upgrading the library alone never breaks an existing callback page.
-   * Origin checking still applies.
+   * upgrading the library alone never breaks an existing callback page,
+   * but only under strict checks: the event must come from `popup` itself
+   * (`event.source === popup`) AND from `expectedOrigin`. The
+   * BroadcastChannel and localStorage channels never accept nonce-less
+   * results.
    */
   allowLegacyMessages?: boolean;
   channelName?: string;
@@ -120,6 +140,8 @@ export function waitForPopupResult(options: WaitForPopupOptions): Promise<PopupR
     onTokens,
     onCode,
     onCookieSession,
+    onMfa,
+    signal,
     nonce,
     allowLegacyMessages = true,
     channelName = OAUTH_BROADCAST_CHANNEL,
@@ -136,6 +158,8 @@ export function waitForPopupResult(options: WaitForPopupOptions): Promise<PopupR
     let hardTimeout: ReturnType<typeof setTimeout> | undefined;
     let graceTimeout: ReturnType<typeof setTimeout> | undefined;
     let channel: BroadcastChannel | null = null;
+    const effectiveTimeoutMs = clamp(timeoutMs);
+    const effectiveGraceMs = clamp(closedGraceMs);
     const hasWindow = typeof window !== 'undefined' && typeof (window as any).addEventListener === 'function';
 
     const cleanup = () => {
@@ -155,7 +179,16 @@ export function waitForPopupResult(options: WaitForPopupOptions): Promise<PopupR
       if (pollClosed !== undefined) clearInterval(pollClosed);
       if (hardTimeout !== undefined) clearTimeout(hardTimeout);
       if (graceTimeout !== undefined) clearTimeout(graceTimeout);
-      if (nonce) removeStoredOAuthResult(nonce, storageKeyPrefix);
+      if (signal) signal.removeEventListener('abort', onAbort);
+      if (nonce) {
+        removeStoredOAuthResult(nonce, storageKeyPrefix);
+        // The callback page writes localStorage before posting, but in
+        // another process; if its write is still in flight when the first
+        // channel lands here, the removal above runs first. Remove again
+        // shortly after so no result (possibly tokens) lingers.
+        const again: any = setTimeout(() => removeStoredOAuthResult(nonce, storageKeyPrefix), 1000);
+        again?.unref?.();
+      }
     };
 
     const claim = (): boolean => {
@@ -169,10 +202,10 @@ export function waitForPopupResult(options: WaitForPopupOptions): Promise<PopupR
       if (claim()) resolve(result);
     };
 
-    const run = async (fn: () => Promise<void>) => {
+    const run = async (fn: () => Promise<void | PopupResult>) => {
       try {
-        await fn();
-        resolve({ success: true });
+        const outcome = await fn();
+        resolve(outcome && typeof outcome === 'object' && typeof outcome.success === 'boolean' ? outcome : { success: true });
       } catch (err: any) {
         resolve({ success: false, error: err?.message || 'oauth_failed' });
       }
@@ -192,9 +225,18 @@ export function waitForPopupResult(options: WaitForPopupOptions): Promise<PopupR
       if (typeof data.expiresAt === 'number' && data.expiresAt < Date.now()) return;
       if (!claim()) return;
 
-      const { access_token, refresh_token, oauth_code, error: popupError, session } = data;
+      const { access_token, refresh_token, oauth_code, error: popupError, session, mfa_required, mfa_ticket } = data;
       if (popupError) {
         resolve({ success: false, error: popupError });
+      } else if (mfa_required && mfa_ticket) {
+        const done = () => resolve({ success: false, mfaRequired: true, mfaTicket: mfa_ticket });
+        if (onMfa) {
+          Promise.resolve()
+            .then(() => onMfa(mfa_ticket))
+            .then(done, done);
+        } else {
+          done();
+        }
       } else if (access_token && refresh_token) {
         void run(() => onTokens({ access_token, refresh_token }));
       } else if (oauth_code) {
@@ -209,7 +251,16 @@ export function waitForPopupResult(options: WaitForPopupOptions): Promise<PopupR
 
     function handleMessage(event: MessageEvent) {
       if (event.origin !== expectedOrigin) return;
+      // Only the popup we opened may answer on this channel. Without this
+      // any same-origin frame or window (or a page that got script into
+      // one) could post a result.
+      if (event.source !== (popup as unknown)) return;
       accept(event.data, allowLegacyMessages);
+    }
+
+    function onAbort() {
+      const reason = (signal as any)?.reason;
+      finish({ success: false, error: typeof reason === 'string' && reason ? reason : 'popup_cancelled' });
     }
 
     function handleBroadcast(event: MessageEvent) {
@@ -247,7 +298,7 @@ export function waitForPopupResult(options: WaitForPopupOptions): Promise<PopupR
         closed = false;
       }
       if (!closed) return;
-      if (!nonce || closedGraceMs <= 0) {
+      if (!nonce || effectiveGraceMs <= 0) {
         finish({ success: false, error: 'popup_closed' });
         return;
       }
@@ -258,7 +309,7 @@ export function waitForPopupResult(options: WaitForPopupOptions): Promise<PopupR
       graceTimeout = setTimeout(() => {
         checkStorage();
         finish({ success: false, error: 'popup_closed' });
-      }, closedGraceMs);
+      }, effectiveGraceMs);
     }, pollIntervalMs);
 
     hardTimeout = setTimeout(() => {
@@ -270,7 +321,15 @@ export function waitForPopupResult(options: WaitForPopupOptions): Promise<PopupR
         // restrictions, browser quirks).
       }
       finish({ success: false, error: 'popup_timeout' });
-    }, timeoutMs);
+    }, effectiveTimeoutMs);
+
+    if (signal) {
+      if (signal.aborted) {
+        onAbort();
+        return;
+      }
+      signal.addEventListener('abort', onAbort);
+    }
 
     // The popup may already have finished (fast cached sign-in) before we
     // got here.

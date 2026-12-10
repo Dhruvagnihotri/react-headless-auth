@@ -7,9 +7,11 @@
  *   'fragment'                   #access_token=...&refresh_token=...
  *   'code'                       ?oauth_code=<single-use, 60s TTL>
  *
- * and errors always arrive as ?error=<code>. Our popup opener additionally
- * appends ?oauth_nonce=<nonce> to the callback URL, which the backend
- * preserves verbatim.
+ * and errors always arrive as ?error=<code>. For an account with MFA the
+ * backend (0.3.0+) sends ?mfa_required=1&mfa_ticket=<ticket> instead of
+ * tokens. The library appends ?oauth_nonce=<nonce> to every redirect_uri
+ * it builds (popup and full-page redirect), which the backend preserves
+ * verbatim, and results are only accepted when that nonce matches.
  *
  * Scrubbing must happen synchronously, before any await, network call or
  * hook, so that analytics (PostHog $current_url, Sentry breadcrumbs) and
@@ -22,6 +24,7 @@ export type OAuthUrlResult =
   | { kind: 'tokens'; access_token: string; refresh_token: string }
   | { kind: 'code'; code: string }
   | { kind: 'error'; error: string }
+  | { kind: 'mfa'; ticket: string }
   | { kind: 'none' };
 
 export interface ParsedOAuthUrl {
@@ -34,6 +37,7 @@ export interface ParsedOAuthUrl {
 
 const TOKEN_KEYS = ['access_token', 'refresh_token'];
 const CODE_KEY = 'oauth_code';
+const MFA_KEYS = ['mfa_required', 'mfa_ticket'];
 const ERROR_KEYS = ['error', 'error_description'];
 
 /**
@@ -81,8 +85,10 @@ export function parseOAuthCallbackUrl(href: string): ParsedOAuthUrl {
   const refreshToken = get('refresh_token');
   const code = get(CODE_KEY);
   const error = get('error');
+  const mfaTicket = get('mfa_ticket');
+  const mfaRequired = get('mfa_required');
 
-  const hasOAuthParams = Boolean(nonce || accessToken || refreshToken || code || error);
+  const hasOAuthParams = Boolean(nonce || accessToken || refreshToken || code || error || mfaTicket || mfaRequired);
 
   let result: OAuthUrlResult = { kind: 'none' };
   if (error) {
@@ -91,6 +97,11 @@ export function parseOAuthCallbackUrl(href: string): ParsedOAuthUrl {
     result = { kind: 'tokens', access_token: accessToken, refresh_token: refreshToken };
   } else if (code) {
     result = { kind: 'code', code };
+  } else if (mfaTicket) {
+    result = { kind: 'mfa', ticket: mfaTicket };
+  } else if (mfaRequired) {
+    // MFA demanded but no ticket to answer it with.
+    result = { kind: 'error', error: 'mfa_ticket_missing' };
   } else if (accessToken || refreshToken) {
     result = { kind: 'error', error: 'missing_tokens' };
   }
@@ -112,7 +123,7 @@ export function stripOAuthParams(href: string, options: ScrubOptions = {}): stri
   const url = toUrl(href);
   if (!url) return href;
 
-  const keys = [...TOKEN_KEYS, CODE_KEY, OAUTH_NONCE_PARAM, ...(includeError ? ERROR_KEYS : [])];
+  const keys = [...TOKEN_KEYS, CODE_KEY, ...MFA_KEYS, OAUTH_NONCE_PARAM, ...(includeError ? ERROR_KEYS : [])];
 
   const query = parseSearch(url.search);
   let queryChanged = /\?/.test(url.search.slice(1));

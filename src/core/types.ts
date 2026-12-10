@@ -3,6 +3,9 @@
  * Framework-agnostic types that can be used anywhere
  */
 
+import type { AuthLogger, LogLevel } from './logger';
+export type { AuthLogger, LogLevel } from './logger';
+
 export interface User {
   id: string | number;
   username?: string;
@@ -147,10 +150,89 @@ export interface AuthResponse {
   access_token?: string;
   refresh_token?: string;
   error?: string;
+  /** snake_case machine code (flask-headless-auth >= 0.3.0). */
+  code?: string;
   message?: string;
   msg?: string;
+  /** Set (with `mfa_ticket` on 0.3.0+) when the login needs a second factor before a session is issued. */
+  mfa_required?: boolean;
+  /** Opaque, short-lived ticket to send back to /verify-mfa with the code (flask-headless-auth >= 0.3.0). */
+  mfa_ticket?: string;
+  /** Access token lifetime in seconds (flask-headless-auth >= 0.3.0, every delivery mode). */
+  expires_in?: number;
+  /** Access token expiry as unix seconds (flask-headless-auth >= 0.3.0, every delivery mode). */
+  access_token_expires_at?: number;
   // Allow additional fields from backend
   [key: string]: any;
+}
+
+/** A pending second-factor challenge (see `useAuth().mfaPending`). */
+export interface MfaChallenge {
+  /** Ticket from the server. null on flask-headless-auth 0.2.x, which identifies the user by email instead. */
+  ticket: string | null;
+  /** Where the challenge came from. */
+  source: 'login' | 'signup' | 'oauth';
+  /** Email the login was attempted with (password login only). Sent to legacy servers that have no ticket. */
+  email?: string;
+  /** Server message, e.g. "MFA token sent to your registered contact". */
+  message?: string;
+  /** Same-origin path to navigate to once the challenge is completed (redirect-flow OAuth). */
+  returnTo?: string | null;
+}
+
+/** Result of login(), signup(), verifyMfa(code) and the OAuth helpers. */
+export interface AuthActionResult<TUser = User> {
+  success: boolean;
+  /** Human-readable error (the server's `message`, or a library error code for client-side failures). */
+  error?: string;
+  /** Machine code: the server's `code`, or a library code such as 'session_not_established'. */
+  code?: string;
+  /** HTTP status of the failing request, when there was one. */
+  status?: number;
+  /** True when the server wants a second factor. Call `verifyMfa(code)`; no session exists yet. */
+  mfaRequired?: boolean;
+  /** The ticket of the pending challenge (also in `mfaPending`). */
+  mfaTicket?: string;
+  /** Server message (e.g. signup's "Registration successful"). */
+  message?: string;
+  /** The signed-in user on success. */
+  user?: TUser;
+}
+
+/** Result of signup(). `accountCreated` is true when the server accepted the registration even if no session resulted. */
+export interface SignupResult<TUser = User> extends AuthActionResult<TUser> {
+  accountCreated?: boolean;
+}
+
+/**
+ * OAuth provider id. 'google' and 'microsoft' map to the `googleLogin` /
+ * `microsoftLogin` endpoints; any other id uses `endpoints.oauthLogin`
+ * (default '/login/{provider}').
+ */
+export type OAuthProvider = 'google' | 'microsoft' | (string & {});
+
+/** Options for a full-page OAuth redirect login. */
+export interface OAuthRedirectOptions {
+  /**
+   * Same-origin relative path (e.g. '/dashboard') to navigate to after the
+   * login completes. Absolute or protocol-relative URLs are ignored.
+   */
+  returnTo?: string;
+  /** Extra query params for the backend (stored in the OAuth state, e.g. promo codes). */
+  params?: Record<string, string>;
+}
+
+/** Options for a popup OAuth login. */
+export interface OAuthPopupOptions {
+  /** Callback page path inside this app. Default '/auth/oauth-callback'. */
+  callbackPath?: string;
+  /** Extra query params for the backend (stored in the OAuth state, e.g. promo codes). */
+  params?: Record<string, string>;
+  /**
+   * When the popup is blocked, fall back to a full-page redirect that
+   * returns to the current page (default true). The params are preserved.
+   */
+  fallbackToRedirect?: boolean;
 }
 
 export interface UpdateUserData {
@@ -193,6 +275,11 @@ export interface AuthEndpoints {
   oauthExchange: string;
   /** GET, lists which OAuth providers the backend has configured (flask-headless-auth >= 0.3.0). */
   oauthProviders: string;
+  /**
+   * Login URL template for providers other than google/microsoft, with
+   * `{provider}` replaced by the provider id. Default '/login/{provider}'.
+   */
+  oauthLogin?: string;
 }
 
 /** Response of GET {apiPrefix}/oauth/providers. */
@@ -215,6 +302,12 @@ export interface AuthConfig {
   // Optional with defaults
   apiPrefix?: string;
   storageStrategy?: StorageStrategy;
+  /**
+   * Proactive refresh delay (ms) used when the access token lifetime is
+   * unknown: no readable JWT and no `expires_in` / `access_token_expires_at`
+   * in the token response (servers older than flask-headless-auth 0.3.0 in
+   * cookie mode). Default 55 minutes.
+   */
   tokenRefreshInterval?: number;
   // Proactively re-schedules a token refresh ~5min before every access
   // token's expiry, forever, independent of any real request ever being
@@ -244,14 +337,21 @@ export interface AuthConfig {
   // past their configured 8-hour cutoff purely from this loop.
   enableProactiveRefresh?: boolean;
 
-  // OAuth
+  // OAuth. The backend owns provider configuration; none of these are read
+  // by the library. Use getOAuthProviders() to find out what is enabled.
+  /** @deprecated Unused by the library. */
   enableGoogle?: boolean;
+  /** @deprecated Unused by the library. */
   enableMicrosoft?: boolean;
+  /** @deprecated Unused by the library (the backend holds the client id). */
   googleClientId?: string;
+  /** @deprecated Unused by the library (the backend holds the client id). */
   microsoftClientId?: string;
-  
+
   // Analytics
+  /** @deprecated Unused by the library. Wire analytics through `hooks` instead. */
   enablePostHog?: boolean;
+  /** @deprecated Unused by the library. */
   posthogApiKey?: string;
   
   // RBAC
@@ -267,11 +367,30 @@ export interface AuthConfig {
   customHeaders?: Record<string, string>;
   endpoints?: Partial<AuthEndpoints>;
   
+  /**
+   * Prefix for every storage key the library owns in the token adapter and
+   * localStorage (tokens, the cross-tab refresh lock, the login/logout
+   * broadcast keys). Use it to run two independent auth instances on one
+   * origin. Default '' keeps the 1.2.x key names (`auth_access_token`,
+   * `__auth_refresh_lock__`, `headlesskits_auth_logout`, ...). A non-empty
+   * value 'x' produces keys like 'x:auth_access_token'.
+   */
+  storageNamespace?: string;
+
   // Debugging
+  /** Shorthand for logLevel 'debug'. */
   debug?: boolean;
-  logLevel?: 'error' | 'warn' | 'info' | 'debug';
+  /** Minimum level that is logged. Default 'warn'. */
+  logLevel?: LogLevel;
+  /** Where log lines go. Default console. */
+  logger?: AuthLogger;
 }
 
+/**
+ * Token persistence backend. LocalStorageAdapter (default, browser) and
+ * AsyncStorageAdapter (React Native) ship with the library; any object with
+ * these methods works. `clear()` must remove only the library's own keys.
+ */
 export interface StorageAdapter {
   getItem(key: string): string | null | Promise<string | null>;
   setItem(key: string, value: string): void | Promise<void>;

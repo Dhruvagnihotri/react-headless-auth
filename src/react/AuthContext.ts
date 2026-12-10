@@ -3,37 +3,80 @@
  */
 
 import { createContext } from 'react';
-import type { User, AuthConfig, OAuthProvidersResponse } from '../core/types';
+import type {
+  User,
+  AuthConfig,
+  AuthResponse,
+  OAuthProvidersResponse,
+  MfaChallenge,
+  AuthActionResult,
+  SignupResult,
+  OAuthProvider,
+  OAuthRedirectOptions,
+  OAuthPopupOptions,
+} from '../core/types';
 
-export interface AuthContextValue {
+/** What the popup login helpers resolve with. */
+export interface OAuthPopupResult {
+  success: boolean;
+  error?: string;
+  /** The account needs a second factor; call verifyMfa(code). */
+  mfaRequired?: boolean;
+  mfaTicket?: string;
+}
+
+/** verifyMfa: the 1.3 one-argument form uses the pending challenge; the 1.2.x (email, code) form still works. */
+export interface VerifyMfaFn<TUser = User> {
+  /** Answer the pending challenge (`mfaPending`). Never throws. */
+  (code: string): Promise<AuthActionResult<TUser>>;
+  /** 1.2.x form: resolves with the raw server response and throws on failure. Now also completes cookie-mode sessions. */
+  (email: string, mfaToken: string): Promise<AuthResponse>;
+}
+
+export interface AuthContextValue<TUser = User> {
   // State
   isAuthenticated: boolean;
   loading: boolean;
   isRefreshingToken: boolean;
-  user: User | null;
+  user: TUser | null;
+  /**
+   * A second-factor challenge waiting for verifyMfa(code), or null. Set by
+   * login(), signup() and OAuth results that need MFA.
+   */
+  mfaPending: MfaChallenge | null;
 
   /** Resolved config (for child hooks to derive URLs) */
   config: Required<AuthConfig>;
   
   // Actions
-  login: (email: string, password: string) => Promise<{ success: boolean; error?: string }>;
-  signup: (credentials: any) => Promise<{ success: boolean; error?: string; message?: string }>;
+  /** `success` is true only once a session exists. MFA accounts resolve `{ success: false, mfaRequired: true, mfaTicket }`. */
+  login: (email: string, password: string) => Promise<AuthActionResult<TUser>>;
+  /** Like login(). `accountCreated` tells a created-but-not-signed-in account apart from a rejected signup. */
+  signup: (credentials: any) => Promise<SignupResult<TUser>>;
   logout: () => Promise<{ success: boolean; error?: string }>;
-  refreshUser: () => Promise<User | null>;
+  refreshUser: () => Promise<TUser | null>;
   refreshAccessToken: () => Promise<boolean>;
-  updateUser: (userData: Partial<User>) => Promise<{ success: boolean; error?: string; user?: Partial<User> }>;
+  updateUser: (userData: Partial<TUser>) => Promise<{ success: boolean; error?: string; user?: Partial<TUser> }>;
   updatePassword: (currentPassword: string, newPassword: string) => Promise<void>;
   requestPasswordReset: (email: string) => Promise<{ message: string }>;
   resetPassword: (token: string, newPassword: string) => Promise<{ message: string }>;
   resendVerificationEmail: () => Promise<{ message: string }>;
   uploadProfilePicture: (file: File | Blob) => Promise<{ message: string; url?: string }>;
-  changeEmail: (newEmail: string, password: string) => Promise<{ success: boolean; error?: string; message?: string; user?: User }>;
+  changeEmail: (newEmail: string, password: string) => Promise<{ success: boolean; error?: string; message?: string; user?: TUser }>;
   deleteAccount: (password?: string) => Promise<{ success: boolean; error?: string; message?: string }>;
-  verifyMfa: (email: string, mfaToken: string) => Promise<any>;
+  verifyMfa: VerifyMfaFn<TUser>;
+  /** Drop the pending MFA challenge (e.g. the user backs out). */
+  cancelMfa: () => void;
+  /** Full-page redirect to Google. `redirectPath` (same-origin path) is navigated to after the login completes. */
   googleLogin: (redirectPath?: string) => void;
+  /** Full-page redirect to Microsoft. `redirectPath` (same-origin path) is navigated to after the login completes. */
   microsoftLogin: (redirectPath?: string) => void;
-  googleLoginPopup: (callbackPath?: string, customParams?: Record<string, string>) => Promise<{ success: boolean; error?: string }>;
-  microsoftLoginPopup: (callbackPath?: string, customParams?: Record<string, string>) => Promise<{ success: boolean; error?: string }>;
+  googleLoginPopup: (callbackPath?: string, customParams?: Record<string, string>) => Promise<OAuthPopupResult>;
+  microsoftLoginPopup: (callbackPath?: string, customParams?: Record<string, string>) => Promise<OAuthPopupResult>;
+  /** Full-page redirect login with any provider the backend serves (`/login/<provider>` by default). */
+  loginWithProvider: (provider: OAuthProvider, options?: OAuthRedirectOptions) => void;
+  /** Popup login with any provider the backend serves. Starting a new popup login cancels the previous one (`error: 'popup_superseded'`). */
+  loginWithProviderPopup: (provider: OAuthProvider, options?: OAuthPopupOptions) => Promise<OAuthPopupResult>;
   checkAuth: () => Promise<void>;
   
   /**
@@ -66,6 +109,6 @@ export interface AuthContextValue {
   getOAuthProviders: () => Promise<OAuthProvidersResponse>;
 }
 
-export const AuthContext = createContext<AuthContextValue | undefined>(undefined);
+export const AuthContext = createContext<AuthContextValue<any> | undefined>(undefined);
 
 export default AuthContext;

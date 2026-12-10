@@ -21,18 +21,13 @@ export function validateConfig(config: Partial<AuthConfig>): Required<AuthConfig
     throw new ConfigValidationError('apiBaseUrl is required');
   }
 
-  // Validate OAuth config
-  if (config.enableGoogle && !config.googleClientId) {
-    console.warn('[AuthConfig] Google OAuth enabled but googleClientId not provided');
-  }
+  // enableGoogle / googleClientId / enablePostHog and friends are accepted
+  // for backward compatibility but unused (deprecated in 1.3.0). The old
+  // "googleClientId not provided" warnings are gone: the client id lives on
+  // the backend, so the warning only ever nagged correct setups.
 
-  if (config.enableMicrosoft && !config.microsoftClientId) {
-    console.warn('[AuthConfig] Microsoft OAuth enabled but microsoftClientId not provided');
-  }
-
-  // Validate PostHog config
-  if (config.enablePostHog && !config.posthogApiKey) {
-    console.warn('[AuthConfig] PostHog enabled but posthogApiKey not provided');
+  if (config.storageNamespace !== undefined && typeof config.storageNamespace !== 'string') {
+    throw new ConfigValidationError('storageNamespace must be a string');
   }
 
   // Derive sibling prefixes from apiPrefix (e.g. /api/mrscribe/auth → /api/mrscribe/rbac)
@@ -61,5 +56,7 @@ export function validateConfig(config: Partial<AuthConfig>): Required<AuthConfig
     endpoints: config.endpoints ?? {},
     debug: config.debug ?? DEFAULT_AUTH_CONFIG.debug!,
     logLevel: config.logLevel ?? DEFAULT_AUTH_CONFIG.logLevel!,
+    logger: config.logger ?? (undefined as any),
+    storageNamespace: config.storageNamespace ?? '',
   };
 }

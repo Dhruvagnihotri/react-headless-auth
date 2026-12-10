@@ -503,7 +503,14 @@ preserved, so the popup's `?oauth_nonce=` survives.
 | `'fragment'` | `<redirect_uri>#access_token=...&refresh_token=...` |
 | `'code'` | `<redirect_uri>?oauth_code=<single-use code, 60s TTL>` |
 
-Errors always arrive as `?error=<code>`.
+Errors always arrive as `?error=<code>`. For an account with MFA (0.3.0+) the redirect carries
+`?mfa_required=1&mfa_ticket=<ticket>` instead of tokens, and `/oauth/exchange` answers
+`{ mfa_required: true, mfa_ticket }`.
+
+Since react-headless-auth 1.3.0 every OAuth start (popup and full-page redirect) puts a random `oauth_nonce` on the
+`redirect_uri`, and the frontend accepts a URL result only when that nonce matches an attempt it started (redirect
+nonces live in the tab's `sessionStorage`). Results without a matching nonce are scrubbed and ignored (login CSRF
+protection). Start OAuth with the library helpers so the nonce is present.
 
 ---
 
@@ -1669,6 +1676,27 @@ Security dashboard (admin only).
 ---
 
 ## Frontend SDK Reference
+
+### 1.3.0 additions at a glance
+
+| API | What it does |
+|---|---|
+| `AuthError` (`status`, `code`, `details`) | Thrown by every `AuthClient` call. `message` is the server's `message` / `msg` / `error`; `code` is `code` / `error_code` / a code-like `error`. `isAuthError(e)` narrows. |
+| `login()` / `signup()` results | `{ success, error?, code?, status?, mfaRequired?, mfaTicket?, message?, user? }`; signup adds `accountCreated`. `success` means a session exists. |
+| `mfaPending`, `verifyMfa(code)`, `cancelMfa()` | Pending second-factor challenge and its completion (cookie and bearer delivery). `verifyMfa(email, code)` (1.2.x) still works. |
+| `AuthClient.verifyMfa({ token, mfaTicket, email? })` | Sends `{ token, mfa_ticket }` to `/verify-mfa`. |
+| `loginWithProvider(provider, { returnTo, params })`, `loginWithProviderPopup(provider, { callbackPath, params, fallbackToRedirect })` | Any provider id; `endpoints.oauthLogin` (default `/login/{provider}`). |
+| `AuthClient.scheduleRefreshFromResponse(response)`, `ensureRefreshScheduled()`, `hasRefreshScheduled()` | Proactive refresh from the JWT, `expires_in`, `access_token_expires_at`, then `tokenRefreshInterval`; every delay clamped to `MAX_TIMEOUT_MS` (2,147,483,647 ms). |
+| `AuthClient.dispose()` / `activate()` / `isActive()` | Stop (and restart) proactive scheduling; AuthProvider disposes on unmount and config change. |
+| `AuthClient.checkAuthDetailed()` | `{ authenticated, refreshAttempted }`. |
+| `AuthClient.getUser({ skipRefresh })`, `getOAuthLoginPath(provider)`, `getLogger()` | Small helpers. |
+| Config `storageNamespace`, `logLevel` (adds `'silent'`), `logger` | Key prefixing and level-filtered logging. |
+| Hooks `onLogout({ source })`, `onSessionExpired`, `onMfaRequired({ challenge })`; `afterLogout({ source })` | `source` is `'local'`, `'remote'` or `'expired'`. |
+| `AuthProvider` props `navigate`, typed `storageAdapter` | Post-OAuth-redirect navigation; adapter latched across renders. |
+| Generics `AuthProvider<TUser>`, `useAuth<TUser>()`, `AuthClient<TUser>`, `HookHandlers<TUser>` | Default `User`. |
+| `waitForPopupResult` options `signal`, `onMfa`; handlers may return a `PopupResult` | Cancellation and MFA. `message` events must come from the popup window. |
+| `completeOAuthPopup()` mode `'rejected'`, `returnTo` | Nonce-less results are dropped. |
+| `rememberOAuthRedirect()`, `sanitizeReturnTo()` | For apps that build their own OAuth start but still want verified returns. |
 
 ### Core Clients
 
@@ -3803,20 +3831,31 @@ All errors follow this format:
 
 ### Frontend Error Handling
 
-**With Hooks:**
+**With Hooks:** `login()` never throws; it resolves a result carrying the server's message, code and status.
 ```tsx
 const { login } = useAuth();
 
+const result = await login(email, password);
+if (result.success) {
+  router.push('/dashboard');
+} else if (result.mfaRequired) {
+  showMfaForm();
+} else if (result.status === 429) {
+  setError('Too many attempts. Try again later.');
+} else {
+  setError(result.error ?? 'Login failed');   // e.g. result.code === 'invalid_credentials'
+}
+```
+
+**With AuthClient:** calls throw `AuthError`.
+```ts
+import { AuthError } from '@headlesskits/react-headless-auth/core';
+
 try {
-  await login(email, password);
+  await client.updatePassword(current, next);
 } catch (error) {
-  if (error.code === 'UNAUTHORIZED') {
-    setError('Invalid credentials');
-  } else if (error.code === 'RATE_LIMIT_EXCEEDED') {
-    setError('Too many attempts. Try again later.');
-  } else {
-    setError('An error occurred: ' + error.message);
-  }
+  if (error instanceof AuthError && error.status === 401) redirectToLogin();
+  else throw error;
 }
 ```
 

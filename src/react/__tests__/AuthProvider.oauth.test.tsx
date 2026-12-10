@@ -12,7 +12,12 @@ import { useUser } from '../hooks/useUser';
 import { useRole } from '../hooks/useRole';
 import { OAuthCallback } from '../components/OAuthCallback';
 import { AuthClient } from '../../core/AuthClient';
-import { OAUTH_BROADCAST_CHANNEL, __resetOAuthGlobalStateForTests } from '../../core/oauthChannel';
+import {
+  OAUTH_BROADCAST_CHANNEL,
+  __resetOAuthGlobalStateForTests,
+  rememberOAuthRedirect,
+  hasPendingOAuthRedirect,
+} from '../../core/oauthChannel';
 import type { AuthContextValue } from '../AuthContext';
 import { FakeBroadcastChannel, installFakeBroadcastChannel } from '../../__tests__/helpers/fakeBroadcastChannel';
 
@@ -85,6 +90,11 @@ function setUrl(pathAndQuery: string) {
   window.history.replaceState(null, '', pathAndQuery);
 }
 
+/** Simulate this tab having started a full-page OAuth redirect with `nonce`. */
+function startedRedirect(nonce: string, returnTo?: string) {
+  rememberOAuthRedirect({ nonce, at: Date.now(), provider: 'google', returnTo: returnTo ?? null });
+}
+
 beforeEach(() => {
   __resetOAuthGlobalStateForTests();
   installFakeBroadcastChannel();
@@ -115,25 +125,27 @@ afterEach(async () => {
 
 describe('AuthProvider redirect-flow OAuth return', () => {
   it('exchanges ?oauth_code= exactly once under StrictMode and scrubs the URL before any request', async () => {
-    setUrl('/?oauth_code=single-use&redirect=%2Fdash');
+    startedRedirect('n1');
+    setUrl('/?oauth_nonce=n1&oauth_code=single-use&keep=1');
     routes['/oauth/exchange'] = () => json({ user: USER }); // cookie delivery: no tokens in body
     routes['/user/@me'] = () => json({ user: USER });
 
     await render(<StrictMode><AuthProvider config={config()}><Probe /></AuthProvider></StrictMode>);
     // Scrubbed synchronously during the first effect pass.
-    expect(window.location.href).toBe(`${ORIGIN}/?redirect=%2Fdash`);
+    expect(window.location.href).toBe(`${ORIGIN}/?keep=1`);
 
     await waitFor(() => !captured.loading && captured.isAuthenticated, 'authenticated');
 
     expect(callsTo('/oauth/exchange')).toHaveLength(1);
     expect(JSON.parse(String(callsTo('/oauth/exchange')[0].init.body))).toEqual({ code: 'single-use' });
-    for (const c of calls) expect(c.href).not.toMatch(/oauth_code/);
+    for (const c of calls) expect(c.href).not.toMatch(/oauth_code|oauth_nonce/);
     expect(captured.user?.id).toBe(7);
     expect(captured.oauthError).toBeNull();
   });
 
   it('a remounted provider on the same page load reuses the in-flight exchange', async () => {
-    setUrl('/?oauth_code=once');
+    startedRedirect('n2');
+    setUrl('/?oauth_nonce=n2&oauth_code=once');
     let release!: () => void;
     routes['/oauth/exchange'] = () => new Promise((resolve) => { release = () => resolve(json({ user: USER })); });
     routes['/user/@me'] = () => json({ user: USER });
@@ -145,8 +157,9 @@ describe('AuthProvider redirect-flow OAuth return', () => {
     expect(callsTo('/oauth/exchange')).toHaveLength(1);
   });
 
-  it('still accepts legacy ?access_token=&refresh_token= and scrubs them', async () => {
-    setUrl('/?access_token=AT&refresh_token=RT');
+  it('accepts ?access_token=&refresh_token= with a matching nonce and scrubs them', async () => {
+    startedRedirect('n3');
+    setUrl('/?oauth_nonce=n3&access_token=AT&refresh_token=RT');
     routes['/user/@me'] = () => json({ user: USER });
 
     await render(<AuthProvider config={config()}><Probe /></AuthProvider>);
@@ -155,8 +168,48 @@ describe('AuthProvider redirect-flow OAuth return', () => {
     for (const c of calls) expect(c.href).not.toMatch(/access_token/);
   });
 
+  it('login CSRF: ignores ?access_token= / ?oauth_code= / #access_token= without a nonce, and scrubs them', async () => {
+    for (const url of ['/?access_token=ATTACKER&refresh_token=RT', '/?oauth_code=ATTACKER', '/#access_token=ATTACKER&refresh_token=RT']) {
+      __resetOAuthGlobalStateForTests();
+      setUrl(url);
+      routes['/oauth/exchange'] = () => json({ access_token: 'x', refresh_token: 'y', user: USER });
+      routes['/user/@me'] = (init) => {
+        const auth = String((init.headers as any)?.Authorization ?? '');
+        return auth.includes('ATTACKER') ? json({ user: { ...USER, id: 666 } }) : json({ error: 'unauthorized' }, 401);
+      };
+      await render(<AuthProvider key={url} config={config({ storageStrategy: 'localStorage-only' })}><Probe /></AuthProvider>);
+      expect(window.location.href).toBe(`${ORIGIN}/`);
+      await waitFor(() => !captured.loading, 'loaded');
+      expect(captured.isAuthenticated).toBe(false);
+      expect(captured.user).toBeNull();
+      expect(localStorage.getItem('auth_access_token')).toBeNull();
+      expect(callsTo('/oauth/exchange')).toHaveLength(0);
+    }
+  });
+
+  it('ignores a result whose nonce does not match a redirect this tab started', async () => {
+    startedRedirect('mine');
+    setUrl('/?oauth_nonce=forged&access_token=ATTACKER&refresh_token=RT');
+    await render(<AuthProvider config={config({ storageStrategy: 'localStorage-only' })}><Probe /></AuthProvider>);
+    await waitFor(() => !captured.loading, 'loaded');
+    expect(captured.isAuthenticated).toBe(false);
+    expect(localStorage.getItem('auth_access_token')).toBeNull();
+    // Our own pending redirect is still there for the real return.
+    expect(hasPendingOAuthRedirect()).toBe(true);
+  });
+
+  it('does not accept the same nonce twice (single use)', async () => {
+    startedRedirect('once');
+    setUrl('/?oauth_nonce=once&access_token=AT&refresh_token=RT');
+    routes['/user/@me'] = () => json({ user: USER });
+    await render(<AuthProvider config={config()}><Probe /></AuthProvider>);
+    await waitFor(() => captured.isAuthenticated, 'authenticated');
+    expect(hasPendingOAuthRedirect()).toBe(false);
+  });
+
   it('accepts #access_token=&refresh_token= from fragment transport', async () => {
-    setUrl('/dashboard#access_token=AT&refresh_token=RT');
+    startedRedirect('n4');
+    setUrl('/dashboard?oauth_nonce=n4#access_token=AT&refresh_token=RT');
     routes['/user/@me'] = () => json({ user: USER });
 
     await render(<AuthProvider config={config({ storageStrategy: 'localStorage-only' })}><Probe /></AuthProvider>);
@@ -165,9 +218,20 @@ describe('AuthProvider redirect-flow OAuth return', () => {
     expect(localStorage.getItem('auth_access_token')).toBe('AT');
   });
 
+  it('completes a cookie-only redirect (only the nonce comes back) and schedules refresh from expires_in', async () => {
+    startedRedirect('n5', '/after');
+    setUrl('/?oauth_nonce=n5');
+    routes['/user/@me'] = () => json({ user: USER });
+    const navigate = vi.fn();
+    await render(<AuthProvider config={config()} navigate={navigate}><Probe /></AuthProvider>);
+    await waitFor(() => captured.isAuthenticated && navigate.mock.calls.length > 0, 'authenticated and navigated');
+    expect(navigate).toHaveBeenCalledWith('/after');
+    expect(window.location.href).toBe(`${ORIGIN}/`);
+  });
+
   it('surfaces ?error= after an OAuth redirect we started, and scrubs it', async () => {
-    sessionStorage.setItem('headlesskits_oauth_redirect_started', String(Date.now()));
-    setUrl('/?error=access_denied');
+    startedRedirect('n6');
+    setUrl('/?oauth_nonce=n6&error=access_denied');
 
     await render(<AuthProvider config={config()}><Probe /></AuthProvider>);
     expect(window.location.href).toBe(`${ORIGIN}/`);
@@ -178,6 +242,15 @@ describe('AuthProvider redirect-flow OAuth return', () => {
     expect(captured.oauthError).toBeNull();
   });
 
+  it('surfaces a nonce-less ?error= only while a redirect is pending', async () => {
+    startedRedirect('n7');
+    setUrl('/?error=oauth_state_invalid');
+    await render(<AuthProvider config={config()}><Probe /></AuthProvider>);
+    await waitFor(() => !captured.loading, 'loaded');
+    expect(captured.oauthError).toBe('oauth_state_invalid');
+    expect(window.location.href).toBe(`${ORIGIN}/`);
+  });
+
   it('leaves an unrelated ?error= alone when no OAuth redirect was started', async () => {
     setUrl('/login?error=session_expired');
     await render(<AuthProvider config={config()}><Probe /></AuthProvider>);
@@ -186,17 +259,18 @@ describe('AuthProvider redirect-flow OAuth return', () => {
     expect(captured.oauthError).toBeNull();
   });
 
-  it('reports a failed code exchange via oauthError', async () => {
-    setUrl('/?oauth_code=expired');
-    routes['/oauth/exchange'] = () => json({ error: 'invalid_or_expired_code' }, 400);
+  it('reports a failed code exchange via oauthError (AuthError code)', async () => {
+    startedRedirect('n8');
+    setUrl('/?oauth_nonce=n8&oauth_code=expired');
+    routes['/oauth/exchange'] = () => json({ error: 'invalid_or_expired_code', code: 'invalid_or_expired_code', message: 'Code expired' }, 400);
 
     await render(<AuthProvider config={config()}><Probe /></AuthProvider>);
     await waitFor(() => !captured.loading, 'loaded');
-    expect(captured.oauthError).toMatch(/invalid_or_expired_code/);
+    expect(captured.oauthError).toBe('Code expired');
     expect(captured.isAuthenticated).toBe(false);
   });
 
-  it('does not touch a popup callback URL (oauth_nonce present); that is completeOAuthPopup\'s job', async () => {
+  it('does not touch a popup callback URL (a nonce this tab did not start); that is completeOAuthPopup\'s job', async () => {
     setUrl('/auth/oauth-callback?oauth_nonce=n&oauth_code=c');
     routes['/oauth/exchange'] = () => json({ user: USER });
     await render(<AuthProvider config={config()}><Probe /></AuthProvider>);
@@ -204,11 +278,33 @@ describe('AuthProvider redirect-flow OAuth return', () => {
     expect(callsTo('/oauth/exchange')).toHaveLength(0);
     expect(window.location.href).toContain('oauth_code=c');
   });
+
+  it('sets mfaPending from ?mfa_required=1&mfa_ticket= and completes through verifyMfa(code), then navigates', async () => {
+    startedRedirect('n9', '/inbox');
+    setUrl('/?oauth_nonce=n9&mfa_required=1&mfa_ticket=TKT');
+    routes['/verify-mfa'] = () => json({ user: USER, expires_in: 900 });
+    routes['/user/@me'] = () => json({ user: USER });
+    const navigate = vi.fn();
+    await render(<AuthProvider config={config()} navigate={navigate}><Probe /></AuthProvider>);
+    await waitFor(() => !captured.loading, 'loaded');
+    expect(window.location.href).toBe(`${ORIGIN}/`);
+    expect(captured.mfaPending).toMatchObject({ ticket: 'TKT', source: 'oauth', returnTo: '/inbox' });
+    expect(captured.isAuthenticated).toBe(false);
+    expect(navigate).not.toHaveBeenCalled();
+
+    let result: any;
+    await act(async () => { result = await captured.verifyMfa('123456'); });
+    expect(result).toMatchObject({ success: true });
+    expect(JSON.parse(String(callsTo('/verify-mfa')[0].init.body))).toEqual({ token: '123456', mfa_ticket: 'TKT' });
+    expect(captured.isAuthenticated).toBe(true);
+    expect(captured.mfaPending).toBeNull();
+    expect(navigate).toHaveBeenCalledWith('/inbox');
+  });
 });
 
 describe('AuthProvider popup login', () => {
   function mockPopup() {
-    const popup = { closed: false, close: vi.fn(), focus: vi.fn() };
+    const popup: any = { closed: false, close: vi.fn(), focus: vi.fn() };
     const open = vi.spyOn(window, 'open').mockImplementation(() => popup as any);
     return { popup, open };
   }
@@ -247,12 +343,12 @@ describe('AuthProvider popup login', () => {
     await render(<AuthProvider config={config()}><Probe /></AuthProvider>);
     await waitFor(() => !captured.loading, 'loaded');
 
-    const { open } = mockPopup();
+    const { popup, open } = mockPopup();
     let result: any;
     const pending = captured.googleLoginPopup().then((r) => { result = r; });
     const nonce = nonceFromOpenCall(open);
-    window.dispatchEvent(new MessageEvent('message', {
-      origin: ORIGIN, data: { type: 'oauth-tokens', nonce, access_token: 'dead', refresh_token: 'dead' },
+    window.dispatchEvent(Object.assign(new Event('message'), {
+      origin: ORIGIN, source: popup, data: { type: 'oauth-tokens', nonce, access_token: 'dead', refresh_token: 'dead' },
     }));
     await act(async () => { await pending; });
     expect(result.success).toBe(false);
@@ -296,17 +392,37 @@ describe('AuthProvider session lifecycle', () => {
     expect(captured.user).toBeNull();
   });
 
-  it('does not tear down the refresh schedule when the parent re-renders with an inline config literal', async () => {
+  it('does not tear down the refresh schedule when the parent re-renders with inline config, hooks and adapter literals', async () => {
     routes['/check-auth'] = () => json({ authenticated: true });
     routes['/user/@me'] = () => json({ user: USER });
-    const clearSpy = vi.spyOn(AuthClient.prototype, 'clearRefreshSchedule');
+    const disposeSpy = vi.spyOn(AuthClient.prototype, 'dispose');
+    const scheduled = vi.spyOn(AuthClient.prototype, 'ensureRefreshScheduled');
+    const memoryAdapter = () => {
+      const m = new Map<string, string>();
+      return {
+        getItem: (k: string) => m.get(k) ?? null,
+        setItem: (k: string, v: string) => { m.set(k, v); },
+        removeItem: (k: string) => { m.delete(k); },
+        clear: () => m.clear(),
+      };
+    };
+    const ui = () => (
+      <AuthProvider
+        config={{ apiBaseUrl: 'https://api.example.com' }}
+        hooks={{ afterLogin: () => {} }}
+        storageAdapter={memoryAdapter()}
+      >
+        <Probe />
+      </AuthProvider>
+    );
 
-    await render(<AuthProvider config={{ apiBaseUrl: 'https://api.example.com' }}><Probe /></AuthProvider>);
-    await waitFor(() => captured.isAuthenticated, 'authenticated');
-    for (let i = 0; i < 3; i++) {
-      await render(<AuthProvider config={{ apiBaseUrl: 'https://api.example.com' }}><Probe /></AuthProvider>);
-    }
-    expect(clearSpy).not.toHaveBeenCalled();
+    await render(ui());
+    await waitFor(() => captured.isAuthenticated && scheduled.mock.calls.length > 0, 'authenticated');
+    const firstValue = captured;
+    for (let i = 0; i < 3; i++) await render(ui());
+    expect(disposeSpy).not.toHaveBeenCalled();
+    // Memoized context: no state changed, so consumers see the same object.
+    expect(captured).toBe(firstValue);
   });
 
   it('bounds the refresh-and-retry when /user/@me keeps answering 401 after successful refreshes', async () => {
@@ -369,7 +485,8 @@ describe('<OAuthCallback />', () => {
   });
 
   it('on a full-page redirect: signs in through AuthProvider, then navigates', async () => {
-    setUrl('/auth/oauth-callback?access_token=AT&refresh_token=RT');
+    startedRedirect('cbn');
+    setUrl('/auth/oauth-callback?oauth_nonce=cbn&access_token=AT&refresh_token=RT');
     routes['/user/@me'] = () => json({ user: USER });
     const navigate = vi.fn();
 
@@ -387,7 +504,8 @@ describe('<OAuthCallback />', () => {
   });
 
   it('shows the provider error and does not navigate', async () => {
-    setUrl('/auth/oauth-callback?error=access_denied');
+    startedRedirect('cbe');
+    setUrl('/auth/oauth-callback?oauth_nonce=cbe&error=access_denied');
     const navigate = vi.fn();
     await render(<AuthProvider config={config()}><OAuthCallback navigate={navigate} /></AuthProvider>);
     await waitFor(() => container.querySelector('[data-oauth-status="error"]') !== null, 'error state');

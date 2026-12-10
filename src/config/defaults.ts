@@ -19,6 +19,7 @@ export const DEFAULT_AUTH_CONFIG: Partial<AuthConfig> = {
   },
   debug: false,
   logLevel: 'warn',
+  storageNamespace: '',
   customHeaders: {},
 };
 
@@ -42,4 +43,5 @@ export const DEFAULT_ENDPOINTS: AuthEndpoints = {
   deleteAccount: '/delete-account',
   oauthExchange: '/oauth/exchange',
   oauthProviders: '/oauth/providers',
+  oauthLogin: '/login/{provider}',
 };

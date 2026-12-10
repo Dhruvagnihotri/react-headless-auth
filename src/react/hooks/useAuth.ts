@@ -3,10 +3,16 @@
  */
 
 import { useContext } from 'react';
-import { AuthContext } from '../AuthContext';
+import { AuthContext, type AuthContextValue } from '../AuthContext';
+import type { User } from '../../core/types';
 
-export function useAuth() {
-  const context = useContext(AuthContext);
+/**
+ * Access auth state and actions. Pass your user type to get it back typed:
+ * `useAuth<MyUser>()`. The type is not checked at runtime; it should match
+ * what your AuthProvider's backend (and transformUser hook) produce.
+ */
+export function useAuth<TUser = User>(): AuthContextValue<TUser> {
+  const context = useContext(AuthContext) as AuthContextValue<TUser> | undefined;
   
   if (context === undefined) {
     throw new Error('useAuth must be used within an AuthProvider');

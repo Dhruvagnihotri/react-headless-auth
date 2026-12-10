@@ -50,6 +50,9 @@ export interface OAuthPopupMessage {
   oauth_code?: string;
   error?: string;
   session?: 'cookie';
+  /** The account needs a second factor; `mfa_ticket` identifies the challenge. */
+  mfa_required?: boolean;
+  mfa_ticket?: string;
   /** Only present on the localStorage copy. Epoch ms. */
   expiresAt?: number;
 }
@@ -193,16 +196,120 @@ export function gcStoredOAuthResults(prefix: string = OAUTH_STORAGE_PREFIX, now:
 }
 
 /**
- * Per-page-load state shared across bundle entries. The package ships
- * `index` and `core` as separate bundles (no code splitting), so a plain
- * module-level variable would exist twice if a consumer imports from both;
- * hanging it off globalThis keeps one copy per JS realm.
+ * Pending full-page OAuth redirects started from this tab.
+ *
+ * A redirect-flow result in the URL (tokens, oauth_code, mfa ticket, error)
+ * is only accepted when its `oauth_nonce` matches one of these. Without the
+ * check any page could be loaded with an attacker's ?access_token=... and
+ * silently sign the visitor into the attacker's account (login CSRF).
+ * sessionStorage is per tab, so a link opened in a new tab never matches.
+ */
+export const OAUTH_REDIRECT_PENDING_KEY = 'headlesskits_oauth_redirect_pending';
+/** How long a started redirect stays acceptable. */
+export const OAUTH_REDIRECT_TTL_MS = 15 * 60 * 1000;
+
+export interface PendingOAuthRedirect {
+  nonce: string;
+  /** Epoch ms when the redirect started. */
+  at: number;
+  provider?: string;
+  /** Same-origin path to go to after the login completes. */
+  returnTo?: string | null;
+}
+
+function readPendingRedirects(ss: Storage, now: number): PendingOAuthRedirect[] {
+  try {
+    const raw = ss.getItem(OAUTH_REDIRECT_PENDING_KEY);
+    if (!raw) return [];
+    const list = JSON.parse(raw);
+    if (!Array.isArray(list)) return [];
+    return list.filter(
+      (e: any) => e && typeof e.nonce === 'string' && typeof e.at === 'number' && now - e.at < OAUTH_REDIRECT_TTL_MS && e.at <= now + 60_000
+    );
+  } catch {
+    return [];
+  }
+}
+
+function writePendingRedirects(ss: Storage, list: PendingOAuthRedirect[]): boolean {
+  try {
+    if (list.length) ss.setItem(OAUTH_REDIRECT_PENDING_KEY, JSON.stringify(list.slice(-5)));
+    else ss.removeItem(OAUTH_REDIRECT_PENDING_KEY);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+/** Record a redirect this tab is about to start. Returns false if sessionStorage is unusable. */
+export function rememberOAuthRedirect(entry: PendingOAuthRedirect): boolean {
+  const ss = getSafeSessionStorage();
+  if (!ss) return false;
+  const list = readPendingRedirects(ss, Date.now()).filter((e) => e.nonce !== entry.nonce);
+  list.push(entry);
+  if (!writePendingRedirects(ss, list)) return false;
+  // Verify the write landed (some privacy modes accept and drop writes).
+  return readPendingRedirects(ss, Date.now()).some((e) => e.nonce === entry.nonce);
+}
+
+/** Remove and return the pending redirect for `nonce`, or null if there is none (or it expired). */
+export function consumeOAuthRedirect(nonce: string): PendingOAuthRedirect | null {
+  const ss = getSafeSessionStorage();
+  if (!ss || !nonce) return null;
+  const now = Date.now();
+  const list = readPendingRedirects(ss, now);
+  const match = list.find((e) => e.nonce === nonce) ?? null;
+  writePendingRedirects(ss, list.filter((e) => e.nonce !== nonce));
+  return match;
+}
+
+/** True if this tab has any unexpired pending redirect. */
+export function hasPendingOAuthRedirect(): boolean {
+  const ss = getSafeSessionStorage();
+  return ss ? readPendingRedirects(ss, Date.now()).length > 0 : false;
+}
+
+/** Forget every pending redirect in this tab. */
+export function clearPendingOAuthRedirects(): void {
+  const ss = getSafeSessionStorage();
+  if (ss) writePendingRedirects(ss, []);
+}
+
+/**
+ * A same-origin relative path, or null. Rejects absolute URLs,
+ * protocol-relative '//host' and backslash tricks so a returnTo can never
+ * become an open redirect.
+ */
+export function sanitizeReturnTo(path: unknown, origin?: string): string | null {
+  if (typeof path !== 'string' || path === '') return null;
+  if (!path.startsWith('/') || path.startsWith('//') || path.startsWith('/\\') || /[\u0000-\u001f\\]/.test(path)) return null;
+  const base = origin ?? (typeof window !== 'undefined' && window.location ? window.location.origin : 'http://localhost');
+  try {
+    const url = new URL(path, base);
+    if (url.origin !== new URL(base).origin) return null;
+    return `${url.pathname}${url.search}${url.hash}`;
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Per-page-load state shared across bundle entries. Since 1.3.0 the
+ * entries share chunks, but a consumer can still end up with two copies of
+ * this module (the CJS and ESM builds both loaded, or two installed
+ * versions), so the state hangs off globalThis: one copy per JS realm.
  */
 interface OAuthGlobalState {
   /** In-flight or settled code exchanges, keyed by the single-use code. */
   exchanges: Map<string, Promise<any>>;
   /** Result parsed (and scrubbed from the URL) on this page load. */
-  pendingRedirect: { result: import('./oauthUrl').OAuthUrlResult; at: number } | null;
+  pendingRedirect: {
+    result: import('./oauthUrl').OAuthUrlResult;
+    at: number;
+    returnTo?: string | null;
+    /** Set by <OAuthCallback /> when it navigates itself, so AuthProvider does not navigate too. */
+    navigationHandled?: boolean;
+  } | null;
   /** Last completeOAuthPopup() outcome, so repeat calls are idempotent. */
   lastCallback: any | null;
 }

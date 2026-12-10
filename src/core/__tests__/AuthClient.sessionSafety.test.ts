@@ -146,8 +146,12 @@ describe('AuthClient refresh failure handling', () => {
 
     const started = Date.now();
     const waiting = client.refreshToken();
-    // Other tab finishes; same-window removal fires no storage event here.
-    setTimeout(() => localStorage.removeItem('__auth_refresh_lock__'), 50);
+    // Other tab finishes (stores its rotated token); same-window removal
+    // fires no storage event here.
+    setTimeout(() => {
+      localStorage.setItem('auth_access_token', 'rotated-a');
+      localStorage.removeItem('__auth_refresh_lock__');
+    }, 50);
 
     expect(await waiting).toBe(true);
     expect(Date.now() - started).toBeLessThan(2000);
@@ -168,10 +172,13 @@ describe('AuthClient cross-tab wait keeps proactive refresh alive', () => {
     const b64 = (o: unknown) => Buffer.from(JSON.stringify(o)).toString('base64url');
     const now = Math.floor(Date.now() / 1000);
     const freshToken = `${b64({ alg: 'none' })}.${b64({ iat: now, exp: now + 900 })}.sig`;
-    await storage.setTokens(freshToken, 'r');
+    await storage.setTokens('old-token', 'r');
     localStorage.setItem('__auth_refresh_lock__', JSON.stringify({ id: 'other-tab', ts: Date.now() }));
 
     const waiting = client.refreshToken();
+    await vi.advanceTimersByTimeAsync(0);
+    // The other tab stores its fresh token, then releases the lock.
+    await storage.setTokens(freshToken, 'r2');
     localStorage.removeItem('__auth_refresh_lock__');
     await vi.advanceTimersByTimeAsync(250);
     expect(await waiting).toBe(true);

@@ -6,13 +6,19 @@
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
 import { waitForPopupResult, type PopupHandle } from '../waitForPopupResult';
 
+let lastPopup: FakePopup | null = null;
+
 class FakePopup implements PopupHandle {
   closed = false;
   close = vi.fn(() => { this.closed = true; });
+  constructor() {
+    lastPopup = this;
+  }
 }
 
-function postMessage(data: any, origin = 'https://example.com') {
-  const event = Object.assign(new Event('message'), { data, origin });
+/** A message event as the popup would send it (source = the popup window). */
+function postMessage(data: any, origin = 'https://example.com', source: unknown = lastPopup) {
+  const event = Object.assign(new Event('message'), { data, origin, source });
   window.dispatchEvent(event as MessageEvent);
 }
 

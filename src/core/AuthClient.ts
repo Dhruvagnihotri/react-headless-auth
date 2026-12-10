@@ -13,9 +13,38 @@ import type {
   UpdateUserData,
   AuthEndpoints,
   OAuthProvidersResponse,
+  OAuthProvider,
 } from './types';
-import { TokenStorage } from './TokenStorage';
+import { TokenStorage, namespacedKey } from './TokenStorage';
 import { getOAuthGlobalState } from './oauthChannel';
+import { AuthError } from './errors';
+import { createLogger, redactBody, type ResolvedLogger } from './logger';
+
+/** Largest delay setTimeout honours. Anything bigger fires after ~1 ms in every engine. */
+export const MAX_TIMEOUT_MS = 2_147_483_647;
+
+/** Clamp a timer delay into [0, MAX_TIMEOUT_MS]. */
+export function clampTimeout(ms: number): number {
+  if (!Number.isFinite(ms)) return MAX_TIMEOUT_MS;
+  return Math.min(MAX_TIMEOUT_MS, Math.max(0, ms));
+}
+
+/** What checkAuthDetailed() found. */
+export interface CheckAuthResult {
+  authenticated: boolean;
+  /** True if the check already tried a token refresh (after a 401), so callers need not try again. */
+  refreshAttempted: boolean;
+}
+
+/** Arguments for verifyMfa (object form). */
+export interface VerifyMfaInput {
+  /** The code the user typed. */
+  token: string;
+  /** Ticket from the MFA challenge (flask-headless-auth >= 0.3.0). */
+  mfaTicket?: string | null;
+  /** Email of the account; only needed by servers without tickets (0.2.x). */
+  email?: string;
+}
 
 /**
  * Why the most recent refresh attempt failed. Only 'rejected' means the
@@ -28,7 +57,7 @@ export type RefreshFailureReason = 'rejected' | 'no_refresh_token' | 'network' |
 /**
  * Default API endpoints
  */
-const DEFAULT_ENDPOINTS: AuthEndpoints = {
+const DEFAULT_ENDPOINTS: Required<AuthEndpoints> = {
   login: '/login',
   logout: '/logout',
   signup: '/register',
@@ -48,15 +77,25 @@ const DEFAULT_ENDPOINTS: AuthEndpoints = {
   deleteAccount: '/delete-account',
   oauthExchange: '/oauth/exchange',
   oauthProviders: '/oauth/providers',
+  oauthLogin: '/login/{provider}',
 };
 
 /**
- * Main authentication client
+ * Main authentication client. `TUser` types what getUser()/updateUser()
+ * return; it defaults to the library's User shape.
  */
-export class AuthClient {
+export class AuthClient<TUser = User> {
   private config: Required<AuthConfig>;
   private storage: TokenStorage;
-  private endpoints: AuthEndpoints;
+  private endpoints: Required<AuthEndpoints>;
+  private log: ResolvedLogger;
+  // Proactive scheduling stops for good once the owner is gone (AuthProvider
+  // unmounted, or rebuilt this client for a new config). Unlike
+  // sessionGeneration this does not discard an in-flight refresh's tokens:
+  // they are valid, and the next client reads them from storage.
+  private active = true;
+  private refreshLockKey: string;
+  private refreshResultKey: string;
   private refreshPromise: Promise<boolean> | null = null;
   private refreshTimeoutId: ReturnType<typeof setTimeout> | null = null;
   // Bumped by cleanup() (logout, account deletion). A refresh that was
@@ -82,6 +121,12 @@ export class AuthClient {
   // instead of racing it.
   private readonly instanceId = `${Date.now()}-${Math.random().toString(36).slice(2)}`;
   private static readonly REFRESH_LOCK_KEY = '__auth_refresh_lock__';
+  // Written by the lock holder right before it releases the lock, so a
+  // waiting tab learns whether the refresh actually worked instead of
+  // assuming it did.
+  private static readonly REFRESH_RESULT_KEY = '__auth_refresh_result__';
+  // Lead time before expiry for proactive refresh.
+  private static readonly REFRESH_LEAD_MS = 5 * 60 * 1000;
   // Floor on the proactive-refresh delay computed in scheduleTokenRefresh.
   // The primary fix for the incident below is scheduling from the token's
   // own exp/iat claim interval (skew-immune - see scheduleTokenRefresh),
@@ -131,14 +176,22 @@ export class AuthClient {
       endpoints: config.endpoints ?? {},
       debug: config.debug ?? false,
       logLevel: config.logLevel ?? 'warn',
+      logger: config.logger ?? (undefined as any),
+      storageNamespace: config.storageNamespace ?? '',
     };
 
     this.storage = storage;
-    this.endpoints = { ...DEFAULT_ENDPOINTS, ...config.endpoints };
+    this.endpoints = { ...DEFAULT_ENDPOINTS, ...(config.endpoints ?? {}) } as Required<AuthEndpoints>;
+    this.log = createLogger(this.config);
+    this.refreshLockKey = namespacedKey(this.config.storageNamespace, AuthClient.REFRESH_LOCK_KEY);
+    this.refreshResultKey = namespacedKey(this.config.storageNamespace, AuthClient.REFRESH_RESULT_KEY);
 
-    if (this.config.debug) {
-      console.log('[AuthClient] Initialized with config:', this.config);
-    }
+    this.log.debug('[AuthClient] Initialized', { apiBaseUrl: this.config.apiBaseUrl, apiPrefix: this.config.apiPrefix, storageStrategy: this.config.storageStrategy });
+  }
+
+  /** The level-filtered logger built from `logger` / `logLevel` / `debug`. */
+  getLogger(): ResolvedLogger {
+    return this.log;
   }
 
   /**
@@ -190,22 +243,61 @@ export class AuthClient {
       const payload = JSON.parse(atob(padded));
       return payload;
     } catch (error) {
-      if (this.config.debug) {
-        console.warn('[AuthClient] Failed to decode JWT:', error);
-      }
+      this.log.debug('[AuthClient] Failed to decode JWT:', error);
       return null;
     }
   }
 
   /**
-   * Schedule token refresh based on JWT expiry
+   * Work out how long to wait before the next proactive refresh.
+   *
+   * Sources, best first:
+   * 1. A readable JWT with exp and iat: (exp - iat) is a duration the
+   *    SERVER issued, so client clock skew cannot affect it.
+   * 2. `expires_in` from the token response (flask-headless-auth >= 0.3.0,
+   *    every delivery mode, so this is what makes proactive refresh work in
+   *    cookie mode, where no token is readable). Also a pure duration.
+   * 3. A JWT with exp only, or `access_token_expires_at`: absolute server
+   *    timestamps compared against this device's clock. The floor below
+   *    bounds the damage of a skewed clock.
+   * 4. `tokenRefreshInterval` (default 55 min) when nothing says when the
+   *    token expires (older servers in cookie mode).
+   *
+   * Every result is floored at MIN_PROACTIVE_REFRESH_DELAY_MS and clamped
+   * to setTimeout's maximum.
    */
-  private scheduleTokenRefresh(token: string): void {
-    // Clear existing timeout
-    if (this.refreshTimeoutId) {
-      clearTimeout(this.refreshTimeoutId);
-      this.refreshTimeoutId = null;
+  private computeRefreshDelay(token?: string | null, data?: AuthResponse | null): { delay: number; basis: string } {
+    const lead = AuthClient.REFRESH_LEAD_MS;
+    const floor = AuthClient.MIN_PROACTIVE_REFRESH_DELAY_MS;
+    const payload = token ? this.decodeJWT(token) : null;
+    const num = (v: unknown) => (typeof v === 'number' && Number.isFinite(v) ? v : typeof v === 'string' && v.trim() !== '' && Number.isFinite(Number(v)) ? Number(v) : null);
+    const expiresIn = num(data?.expires_in);
+    const expiresAt = num(data?.access_token_expires_at);
+
+    let raw: number;
+    let basis: string;
+    if (payload?.exp && payload?.iat) {
+      raw = (payload.exp - payload.iat) * 1000 - lead;
+      basis = 'jwt exp-iat';
+    } else if (expiresIn !== null && expiresIn > 0) {
+      raw = expiresIn * 1000 - lead;
+      basis = 'expires_in';
+    } else if (payload?.exp) {
+      raw = payload.exp * 1000 - lead - Date.now();
+      basis = 'jwt exp';
+    } else if (expiresAt !== null && expiresAt > 0) {
+      raw = expiresAt * 1000 - lead - Date.now();
+      basis = 'access_token_expires_at';
+    } else {
+      raw = this.config.tokenRefreshInterval;
+      basis = 'tokenRefreshInterval';
     }
+    return { delay: clampTimeout(Math.max(floor, raw)), basis };
+  }
+
+  /** Arm the proactive refresh timer. No-op when disabled or the client is disposed. */
+  private armRefreshTimer(delay: number, basis: string): void {
+    this.clearRefreshSchedule();
 
     // enableProactiveRefresh: false requires every authenticated call to
     // already go through createAuthFetch/useAuthFetch's reactive
@@ -221,68 +313,91 @@ export class AuthClient {
     // timeout above) means toggling this off also cancels an
     // already-scheduled refresh, not just future ones.
     if (!this.config.enableProactiveRefresh) {
-      if (this.config.debug) {
-        console.log('[AuthClient] Proactive refresh disabled - relying on reactive refresh-on-401 only');
-      }
+      this.log.debug('[AuthClient] Proactive refresh disabled - relying on reactive refresh-on-401 only');
+      return;
+    }
+    if (!this.active) {
+      this.log.debug('[AuthClient] Client disposed; not scheduling proactive refresh');
       return;
     }
 
-    const payload = this.decodeJWT(token);
-    const leadMs = 5 * 60 * 1000;
+    this.log.debug(`[AuthClient] Scheduling token refresh in ${Math.floor(delay / 1000)}s (${basis})`);
+    this.refreshTimeoutId = setTimeout(async () => {
+      this.refreshTimeoutId = null;
+      this.log.debug('[AuthClient] Proactive token refresh triggered');
+      await this.refreshToken();
+    }, clampTimeout(delay));
+  }
 
-    if (payload?.exp && payload?.iat) {
-      // Both exp and iat are timestamps the SERVER issued - their
-      // difference is a pure duration with no client Date.now() in it at
-      // all, so client clock skew cannot affect it. setTimeout measures
-      // real elapsed time from now regardless of what the client's clock
-      // claims "now" is, so scheduling from this duration (rather than
-      // comparing an absolute server timestamp against Date.now(), as the
-      // exp-only branch below still does) is genuinely skew-immune, not
-      // just bounded by the floor.
-      const tokenLifetimeMs = (payload.exp - payload.iat) * 1000;
-      const delay = Math.max(AuthClient.MIN_PROACTIVE_REFRESH_DELAY_MS, tokenLifetimeMs - leadMs);
+  /**
+   * Schedule token refresh based on JWT expiry
+   */
+  private scheduleTokenRefresh(token: string, data?: AuthResponse | null): void {
+    const { delay, basis } = this.computeRefreshDelay(token, data);
+    this.armRefreshTimer(delay, basis);
+  }
 
-      if (this.config.debug) {
-        console.log(`[AuthClient] Scheduling token refresh in ${Math.floor(delay / 1000)}s (claim-interval, skew-immune)`);
-      }
+  /**
+   * Schedule the next proactive refresh from a token response (login,
+   * register, refresh, /oauth/exchange, /verify-mfa). Uses the access token
+   * in the body when there is one, else `expires_in` /
+   * `access_token_expires_at`, else `tokenRefreshInterval`.
+   */
+  scheduleRefreshFromResponse(response: AuthResponse | null | undefined): void {
+    const { delay, basis } = this.computeRefreshDelay(response?.access_token ?? null, response ?? null);
+    this.armRefreshTimer(delay, basis);
+  }
 
-      this.refreshTimeoutId = setTimeout(async () => {
-        if (this.config.debug) {
-          console.log('[AuthClient] JWT-aware token refresh triggered');
-        }
-        await this.refreshToken();
-      }, delay);
-    } else if (payload?.exp) {
-      // No iat claim to derive a skew-immune duration from - fall back to
-      // comparing the server's exp against this device's own clock. The
-      // floor still bounds the damage if that clock is skewed, but can't
-      // eliminate the loop the way the branch above does.
-      const expiryTime = payload.exp * 1000;
-      const refreshTime = expiryTime - leadMs;
-      const delay = Math.max(AuthClient.MIN_PROACTIVE_REFRESH_DELAY_MS, refreshTime - Date.now());
-
-      if (this.config.debug) {
-        console.log(`[AuthClient] Scheduling token refresh in ${Math.floor(delay / 1000)}s (expires at ${new Date(expiryTime).toISOString()})`);
-      }
-
-      this.refreshTimeoutId = setTimeout(async () => {
-        if (this.config.debug) {
-          console.log('[AuthClient] JWT-aware token refresh triggered');
-        }
-        await this.refreshToken();
-      }, delay);
-    } else {
-      // No JWT expiry found - fallback to interval-based (50 minutes)
-      const fallbackDelay = 50 * 60 * 1000;
-      
-      if (this.config.debug) {
-        console.log(`[AuthClient] No JWT expiry found, using fallback refresh in ${fallbackDelay / 1000}s`);
-      }
-      
-      this.refreshTimeoutId = setTimeout(async () => {
-        await this.refreshToken();
-      }, fallbackDelay);
+  /**
+   * Persist a token response (login, signup, /verify-mfa, /oauth/exchange)
+   * and schedule proactive refresh, for callers that use AuthClient without
+   * `<AuthProvider>` (vanilla JS, workers, scripts, other frameworks).
+   * `login()` and friends only make the request; this is the step the
+   * provider performs for you.
+   *
+   * Body tokens are stored when the client is `localStorage-only` or not
+   * running in a browser (no `document`, so no cookie jar); in a browser in
+   * cookie mode the server's httpOnly cookies are the session.
+   *
+   * Returns `'mfa_required'` (call verifyMfa() with `response.mfa_ticket`,
+   * then pass its response here), `'session'`, or `'none'` when the response
+   * carries neither tokens nor a cookie-mode success.
+   */
+  async establishSession(response: AuthResponse | null | undefined): Promise<'session' | 'mfa_required' | 'none'> {
+    if (!response) return 'none';
+    if ((response as { mfa_required?: unknown }).mfa_required) return 'mfa_required';
+    const hasBodyTokens = !!(response.access_token && response.refresh_token);
+    const browser = typeof document !== 'undefined';
+    if (hasBodyTokens && (this.config.storageStrategy === 'localStorage-only' || !browser)) {
+      await this.storage.setTokens(response.access_token as string, response.refresh_token as string);
+    } else if (!hasBodyTokens && !browser) {
+      return 'none';
     }
+    this.scheduleRefreshFromResponse(response);
+    return 'session';
+  }
+
+  /**
+   * Make sure a proactive refresh is scheduled for an existing session
+   * (page load in cookie mode, where nothing was scheduled yet). Uses the
+   * stored token in localStorage mode, else `tokenRefreshInterval`. Does
+   * nothing if a timer is already armed.
+   */
+  async ensureRefreshScheduled(): Promise<void> {
+    if (this.refreshTimeoutId !== null || !this.config.enableProactiveRefresh || !this.active) return;
+    let token: string | null = null;
+    try {
+      if (await this.storage.shouldUseLocalStorage()) token = await this.storage.getAccessToken();
+    } catch {
+      token = null;
+    }
+    if (this.refreshTimeoutId !== null) return;
+    this.scheduleTokenRefresh(token ?? '', null);
+  }
+
+  /** True while a proactive refresh timer is armed. */
+  hasRefreshScheduled(): boolean {
+    return this.refreshTimeoutId !== null;
   }
 
   /**
@@ -314,7 +429,7 @@ export class AuthClient {
       // modes) - reading it inside this try, not in a guard above it,
       // is what keeps this failing open in those cases too.
       if (!window.localStorage) return true;
-      const raw = window.localStorage.getItem(AuthClient.REFRESH_LOCK_KEY);
+      const raw = window.localStorage.getItem(this.refreshLockKey);
       if (raw) {
         const existing = JSON.parse(raw) as { id: string; ts: number };
         if (Date.now() - existing.ts < AuthClient.REFRESH_LOCK_TTL_MS) {
@@ -324,7 +439,7 @@ export class AuthClient {
       }
 
       const mine = { id: this.instanceId, ts: Date.now() };
-      window.localStorage.setItem(AuthClient.REFRESH_LOCK_KEY, JSON.stringify(mine));
+      window.localStorage.setItem(this.refreshLockKey, JSON.stringify(mine));
 
       // localStorage has no atomic compare-and-set, so two tabs writing in
       // the same instant would both believe they'd won (last write simply
@@ -334,7 +449,7 @@ export class AuthClient {
       // this fix exists for) down to "the same microsecond" - and even in
       // that residual case, the outcome is no worse than before this fix
       // existed (both tabs proceed).
-      const confirm = window.localStorage.getItem(AuthClient.REFRESH_LOCK_KEY);
+      const confirm = window.localStorage.getItem(this.refreshLockKey);
       return confirm === JSON.stringify(mine);
     } catch {
       return true;
@@ -344,40 +459,59 @@ export class AuthClient {
   /**
    * Release the cross-tab refresh lock, but only if this tab still holds
    * it (never clear a lock some other tab has since taken, e.g. after
-   * this one's lock went stale and was overtaken).
+   * this one's lock went stale and was overtaken). Before releasing, the
+   * outcome is published so waiting tabs can verify it.
    */
-  private releaseRefreshLock(): void {
+  private releaseRefreshLock(outcome?: { ok: boolean; reason: RefreshFailureReason | null }): void {
     if (typeof window === 'undefined') return;
     try {
       // See the matching comment in acquireRefreshLock - the property
       // read itself belongs inside the try, not guarded above it.
       if (!window.localStorage) return;
-      const raw = window.localStorage.getItem(AuthClient.REFRESH_LOCK_KEY);
+      const raw = window.localStorage.getItem(this.refreshLockKey);
       if (!raw) return;
       const existing = JSON.parse(raw) as { id: string; ts: number };
       if (existing.id === this.instanceId) {
-        window.localStorage.removeItem(AuthClient.REFRESH_LOCK_KEY);
+        if (outcome) {
+          window.localStorage.setItem(
+            this.refreshResultKey,
+            JSON.stringify({ id: this.instanceId, at: Date.now(), ok: outcome.ok, reason: outcome.reason })
+          );
+        }
+        window.localStorage.removeItem(this.refreshLockKey);
       }
     } catch {
       // Best-effort - a leftover lock just falls back to the TTL above.
     }
   }
 
+  /** The outcome another tab published for a refresh that finished at or after `since`. */
+  private readPublishedRefreshResult(since: number): { ok: boolean; reason: RefreshFailureReason | null } | null {
+    try {
+      if (typeof window === 'undefined' || !window.localStorage) return null;
+      const raw = window.localStorage.getItem(this.refreshResultKey);
+      if (!raw) return null;
+      const parsed = JSON.parse(raw) as { id?: string; at?: number; ok?: boolean; reason?: RefreshFailureReason | null };
+      if (typeof parsed.at !== 'number' || parsed.at < since || typeof parsed.ok !== 'boolean') return null;
+      if (parsed.id === this.instanceId) return null;
+      return { ok: parsed.ok, reason: parsed.reason ?? null };
+    } catch {
+      return null;
+    }
+  }
+
   /**
    * Wait for another tab's in-flight refresh to finish, instead of
-   * starting a redundant/racing one of our own. Resolves `true` either
-   * way once the other tab's lock clears (or the TTL safety valve fires)
-   * - this deliberately does not try to know whether the OTHER tab's
-   * refresh actually succeeded. If it didn't, the request that triggered
-   * this call gets its own 401 on retry and fails through the normal,
-   * already-correct single-tab path; this only removes the redundant
-   * network call in the common, harmless case.
+   * starting a redundant/racing one of our own. Resolves once the other
+   * tab's lock clears (or the TTL safety valve fires); the caller then
+   * verifies the outcome (see refreshToken).
    */
-  private waitForOtherTabRefresh(): Promise<boolean> {
+  private waitForOtherTabRefresh(): Promise<void> {
     return new Promise((resolve) => {
       let settled = false;
       let timeoutId: ReturnType<typeof setTimeout>;
       let pollId: ReturnType<typeof setInterval>;
+      const lockKey = this.refreshLockKey;
 
       const finish = () => {
         if (settled) return;
@@ -385,14 +519,14 @@ export class AuthClient {
         window.removeEventListener('storage', onStorage);
         clearTimeout(timeoutId);
         clearInterval(pollId);
-        resolve(true);
+        resolve();
       };
 
       // `storage` events fire only in OTHER tabs/windows, never the tab
       // that made the change - exactly the cross-tab-only signal wanted
       // here, with no risk of a tab reacting to its own write.
       const onStorage = (event: StorageEvent) => {
-        if (event.key === AuthClient.REFRESH_LOCK_KEY && event.newValue === null) {
+        if (event.key === lockKey && event.newValue === null) {
           finish();
         }
       };
@@ -403,7 +537,7 @@ export class AuthClient {
       // events entirely; without this poll that case waited the full TTL.
       pollId = setInterval(() => {
         try {
-          const raw = window.localStorage.getItem(AuthClient.REFRESH_LOCK_KEY);
+          const raw = window.localStorage.getItem(lockKey);
           if (!raw) {
             finish();
             return;
@@ -426,13 +560,15 @@ export class AuthClient {
     endpoint: string,
     options: RequestInit = {},
     includeAuth: boolean = false,
-    retryOn401: boolean = true
+    retryOn401: boolean = true,
+    onRefreshAttempt?: () => void
   ): Promise<T> {
     const url = this.getUrl(endpoint);
     const headers = await this.createHeaders(includeAuth);
 
-    if (this.config.debug) {
-      console.log('[AuthClient] Request:', url, options);
+    if (this.log.enabled('debug')) {
+      // Never log the raw options: login/signup/update bodies carry passwords.
+      this.log.debug('[AuthClient] Request:', options.method ?? 'GET', url, redactBody(options.body));
     }
 
     const response = await fetch(url, {
@@ -446,66 +582,61 @@ export class AuthClient {
 
     // Handle 401 - token might be corrupted/expired
     if (response.status === 401 && includeAuth && retryOn401) {
-      if (this.config.debug) {
-        console.warn('[AuthClient] Got 401, token may be corrupted/expired. Attempting refresh...');
-      }
-      
+      this.log.debug('[AuthClient] Got 401, token may be corrupted/expired. Attempting refresh...');
+      onRefreshAttempt?.();
       const refreshed = await this.refreshToken();
-      
+
       if (refreshed) {
-        if (this.config.debug) {
-          console.log('[AuthClient] Refresh successful, retrying original request');
-        }
+        this.log.debug('[AuthClient] Refresh successful, retrying original request');
         // Retry the original request (but don't retry again to avoid infinite loop)
         return this.request<T>(endpoint, options, includeAuth, false);
-      } else {
-        // Refresh failed. _performRefresh already cleared stored tokens if
-        // (and only if) the backend rejected the refresh token; a network
-        // blip or 5xx during refresh must not wipe a still-valid session.
-        if (this.config.debug) {
-          console.error('[AuthClient] Refresh failed:', this.lastRefreshFailure);
-        }
-        throw new Error(`Authentication failed (401): Invalid or expired token`);
       }
+      // Refresh failed. _performRefresh already cleared stored tokens if
+      // (and only if) the backend rejected the refresh token; a network
+      // blip or 5xx during refresh must not wipe a still-valid session.
+      this.log.debug('[AuthClient] Refresh failed:', this.lastRefreshFailure);
+      const body = await response.json().catch(() => ({}));
+      const base = AuthError.fromResponse(401, body);
+      throw new AuthError('Authentication failed (401): Invalid or expired token', {
+        status: 401,
+        code: base.code ?? 'session_expired',
+        details: body,
+      });
     }
 
     if (!response.ok) {
       const errorData = await response.json().catch(() => ({}));
-      const detail = errorData.error || errorData.message || 'Unknown error';
-      throw new Error(`Request failed (${response.status}): ${detail}`);
+      throw AuthError.fromResponse(response.status, errorData);
     }
 
     return response.json();
   }
 
   /**
-   * Login with email and password
+   * Login with email and password. An MFA account answers with
+   * `{ mfa_required: true, mfa_ticket }` and no session; see verifyMfa().
    */
   async login(email: string, password: string): Promise<AuthResponse> {
-    const response = await this.request<AuthResponse>(
+    return this.request<AuthResponse>(
       this.endpoints.login,
       {
         method: 'POST',
         body: JSON.stringify({ email, password }),
       }
     );
-
-    return response;
   }
 
   /**
    * Signup new user
    */
   async signup(credentials: SignupCredentials): Promise<AuthResponse> {
-    const response = await this.request<AuthResponse>(
+    return this.request<AuthResponse>(
       this.endpoints.signup,
       {
         method: 'POST',
         body: JSON.stringify(credentials),
       }
     );
-
-    return response;
   }
 
   /**
@@ -527,26 +658,48 @@ export class AuthClient {
    * Check authentication status
    */
   async checkAuth(): Promise<boolean> {
+    return (await this.checkAuthDetailed()).authenticated;
+  }
+
+  /**
+   * Like checkAuth(), but also says whether a refresh was already tried
+   * (check-auth answered 401), so a caller does not refresh a second time.
+   * Expiry fields in the response, if the server sends them, reschedule
+   * proactive refresh.
+   */
+  async checkAuthDetailed(): Promise<CheckAuthResult> {
+    let refreshAttempted = false;
     try {
-      const response = await this.request<{ authenticated: boolean }>(
+      const response = await this.request<AuthResponse & { authenticated?: boolean }>(
         this.endpoints.checkAuth,
         { method: 'GET' },
-        true
+        true,
+        true,
+        () => {
+          refreshAttempted = true;
+        }
       );
-      return response.authenticated ?? true;
+      const authenticated = response.authenticated ?? true;
+      if (authenticated && (response.expires_in !== undefined || response.access_token_expires_at !== undefined)) {
+        this.scheduleRefreshFromResponse(response);
+      }
+      return { authenticated, refreshAttempted };
     } catch {
-      return false;
+      return { authenticated: false, refreshAttempted };
     }
   }
 
   /**
-   * Get current user data
+   * Get current user data.
+   * @param options.skipRefresh Do not try a token refresh on 401 (used while
+   *   probing whether cookies work, where a refresh is pointless).
    */
-  async getUser(): Promise<User> {
-    const response = await this.request<{ user: User }>(
+  async getUser(options: { skipRefresh?: boolean } = {}): Promise<TUser> {
+    const response = await this.request<{ user: TUser }>(
       this.endpoints.userMe,
       { method: 'GET' },
-      true
+      true,
+      !options.skipRefresh
     );
     return response.user;
   }
@@ -554,8 +707,8 @@ export class AuthClient {
   /**
    * Update user data (profile fields, or password via { password } key)
    */
-  async updateUser(data: UpdateUserData): Promise<User> {
-    const response = await this.request<{ user: User; message?: string }>(
+  async updateUser(data: UpdateUserData): Promise<TUser> {
+    const response = await this.request<{ user: TUser; message?: string }>(
       this.endpoints.updateUser,
       {
         method: 'POST',
@@ -677,22 +830,32 @@ export class AuthClient {
     });
     if (!response.ok) {
       const errorData = await response.json().catch(() => ({}));
-      throw new Error(errorData.error || `Upload failed: ${response.status}`);
+      throw AuthError.fromResponse(response.status, errorData);
     }
     return response.json();
   }
 
   /**
-   * Verify MFA token
+   * Answer an MFA challenge. The code is sent as `token`, with the
+   * challenge's `mfa_ticket` (flask-headless-auth >= 0.3.0) and/or `email`
+   * (0.2.x). The response is a normal token response (tokens in the body
+   * and/or httpOnly cookies, plus expiry fields).
+   *
+   * verifyMfa({ token, mfaTicket }) is the 0.3.0 form; the 1.2.x
+   * verifyMfa(email, code) form still works.
    */
-  async verifyMfa(email: string, mfaToken: string): Promise<AuthResponse> {
-    return this.request<AuthResponse>(
-      this.endpoints.verifyMfa,
-      {
-        method: 'POST',
-        body: JSON.stringify({ email, mfa_token: mfaToken }),
-      }
-    );
+  async verifyMfa(input: VerifyMfaInput): Promise<AuthResponse>;
+  async verifyMfa(email: string, mfaToken: string): Promise<AuthResponse>;
+  async verifyMfa(inputOrEmail: VerifyMfaInput | string, mfaToken?: string): Promise<AuthResponse> {
+    const input: VerifyMfaInput =
+      typeof inputOrEmail === 'string' ? { email: inputOrEmail, token: mfaToken ?? '' } : inputOrEmail;
+    const body: Record<string, string> = { token: input.token };
+    if (input.mfaTicket) body.mfa_ticket = input.mfaTicket;
+    if (input.email) body.email = input.email;
+    return this.request<AuthResponse>(this.endpoints.verifyMfa, {
+      method: 'POST',
+      body: JSON.stringify(body),
+    });
   }
 
   /**
@@ -710,15 +873,10 @@ export class AuthClient {
     
     // Cookie mode - no token to return, cookies are sent automatically
     if (!usingLocalStorage) {
-      if (this.config.debug) {
-        console.log('[AuthClient] Cookie mode: No token needed, use credentials: "include"');
-      }
-      
       // If force refresh requested, do it but still return null (cookie mode)
       if (options.forceRefresh) {
         await this.refreshToken();
       }
-      
       return null;
     }
     
@@ -727,18 +885,11 @@ export class AuthClient {
     
     // If force refresh or no token, try to refresh
     if (options.forceRefresh || !token) {
-      if (this.config.debug) {
-        console.log('[AuthClient] Refreshing token...');
-      }
-      
+      this.log.debug('[AuthClient] Refreshing token...');
       const refreshed = await this.refreshToken();
       if (refreshed) {
         token = await this.storage.getAccessToken();
       }
-    }
-    
-    if (this.config.debug) {
-      console.log('[AuthClient] Returning access token:', token ? 'present' : 'not found');
     }
     
     return token;
@@ -750,26 +901,15 @@ export class AuthClient {
   async refreshToken(): Promise<boolean> {
     // Prevent multiple simultaneous refresh attempts within this tab
     if (this.refreshPromise) {
-      if (this.config.debug) {
-        console.log('[AuthClient] Refresh already in progress, waiting...');
-      }
+      this.log.debug('[AuthClient] Refresh already in progress, waiting...');
       return this.refreshPromise;
     }
 
     if (!this.acquireRefreshLock()) {
-      if (this.config.debug) {
-        console.log('[AuthClient] Another tab is refreshing, waiting for it instead of racing...');
-      }
+      this.log.debug('[AuthClient] Another tab is refreshing, waiting for it instead of racing...');
       // Shared like a real refresh, so concurrent callers in this tab wait
       // on one listener instead of each attaching their own.
-      const waiting = this.waitForOtherTabRefresh().then(async (result) => {
-        // The other tab refreshed the shared tokens; this tab's proactive
-        // timer already fired (that may be what brought us here), so
-        // without rescheduling from the new token this tab would stop
-        // refreshing proactively for good.
-        await this.rescheduleFromStoredToken();
-        return result;
-      });
+      const waiting = this.refreshAfterOtherTab();
       this.refreshPromise = waiting;
       try {
         return await waiting;
@@ -778,15 +918,73 @@ export class AuthClient {
       }
     }
 
-    const performing = this._performRefresh();
+    const performing = this.performLockedRefresh();
     this.refreshPromise = performing;
     try {
-      const result = await performing;
-      return result;
+      return await performing;
     } finally {
       if (this.refreshPromise === performing) this.refreshPromise = null;
-      this.releaseRefreshLock();
     }
+  }
+
+  /** Run the refresh while holding the cross-tab lock, then publish the outcome and release it. */
+  private async performLockedRefresh(): Promise<boolean> {
+    let ok = false;
+    try {
+      ok = await this._performRefresh();
+      return ok;
+    } finally {
+      this.releaseRefreshLock({ ok, reason: ok ? null : this.lastRefreshFailure });
+    }
+  }
+
+  /**
+   * Another tab held the lock. Wait for it, then verify what happened
+   * rather than assuming success: the published outcome if the other tab
+   * wrote one, else (localStorage mode) whether the stored access token
+   * actually changed. If neither tells us (the other tab crashed, or runs
+   * an older version of this library in cookie mode), refresh ourselves.
+   */
+  private async refreshAfterOtherTab(): Promise<boolean> {
+    const since = Date.now();
+    let usingLocalStorage = false;
+    let tokenBefore: string | null = null;
+    try {
+      usingLocalStorage = await this.storage.shouldUseLocalStorage();
+      if (usingLocalStorage) tokenBefore = await this.storage.getAccessToken();
+    } catch {
+      // Treat as unknown.
+    }
+
+    await this.waitForOtherTabRefresh();
+
+    const published = this.readPublishedRefreshResult(since);
+    let verified: boolean | null = published ? published.ok : null;
+    if (verified === null && usingLocalStorage) {
+      const tokenAfter = await this.storage.getAccessToken().catch(() => null);
+      if (tokenAfter && tokenAfter !== tokenBefore) verified = true;
+    }
+
+    if (verified === true) {
+      this.lastRefreshFailure = null;
+      // The other tab refreshed the shared tokens; this tab's proactive
+      // timer already fired (that may be what brought us here), so
+      // without rescheduling from the new token this tab would stop
+      // refreshing proactively for good.
+      await this.rescheduleFromStoredToken();
+      return true;
+    }
+    if (verified === false && published) {
+      this.lastRefreshFailure = published.reason ?? 'rejected';
+      return false;
+    }
+
+    // Unknown outcome: do it ourselves, once.
+    if (!this.acquireRefreshLock()) {
+      this.lastRefreshFailure = 'server';
+      return false;
+    }
+    return this.performLockedRefresh();
   }
 
   /**
@@ -799,11 +997,16 @@ export class AuthClient {
   }
 
   private async rescheduleFromStoredToken(): Promise<void> {
-    if (!this.config.enableProactiveRefresh) return;
+    if (!this.config.enableProactiveRefresh || !this.active) return;
     try {
-      if (!(await this.storage.shouldUseLocalStorage())) return;
-      const token = await this.storage.getAccessToken();
-      if (token) this.scheduleTokenRefresh(token);
+      if (await this.storage.shouldUseLocalStorage()) {
+        const token = await this.storage.getAccessToken();
+        if (token) this.scheduleTokenRefresh(token);
+        return;
+      }
+      // Cookie mode: the token is unreadable; keep the chain alive on the
+      // fallback interval (the next refresh response reschedules precisely).
+      this.scheduleTokenRefresh('', null);
     } catch {
       // Best effort; the reactive 401 path still recovers.
     }
@@ -816,9 +1019,7 @@ export class AuthClient {
     const generation = this.sessionGeneration;
     const superseded = () => {
       if (generation === this.sessionGeneration) return false;
-      if (this.config.debug) {
-        console.log('[AuthClient] Session ended while refresh was in flight; discarding result');
-      }
+      this.log.debug('[AuthClient] Session ended while refresh was in flight; discarding result');
       this.lastRefreshFailure = 'superseded';
       return true;
     };
@@ -833,9 +1034,7 @@ export class AuthClient {
         if (refreshToken) {
           headers['Authorization'] = `Bearer ${refreshToken}`;
         } else {
-          if (this.config.debug) {
-            console.warn('[AuthClient] No refresh token found in localStorage');
-          }
+          this.log.debug('[AuthClient] No refresh token found in localStorage');
           this.lastRefreshFailure = 'no_refresh_token';
           return false;
         }
@@ -851,9 +1050,7 @@ export class AuthClient {
       if (superseded()) return false;
 
       if (!response.ok) {
-        if (this.config.debug) {
-          console.warn(`[AuthClient] Refresh failed with status ${response.status}`);
-        }
+        this.log.debug(`[AuthClient] Refresh failed with status ${response.status}`);
         this.clearRefreshSchedule();
         // Only a definitive rejection of the refresh token ends the
         // session. A 5xx (backend restarting, DB blip) is transient:
@@ -868,30 +1065,27 @@ export class AuthClient {
         return false;
       }
 
-      const data = await response.json();
+      const data: AuthResponse = await response.json().catch(() => ({}));
       if (superseded()) return false;
 
       // Update tokens if in localStorage mode
       if (data.access_token && data.refresh_token && usingLocalStorage) {
         await this.storage.setTokens(data.access_token, data.refresh_token);
-        
-        // Schedule next refresh based on new token
-        this.scheduleTokenRefresh(data.access_token);
-      } else if (data.access_token) {
-        // Cookie mode - schedule based on access token from response
-        this.scheduleTokenRefresh(data.access_token);
       }
+      // Schedule the next refresh from this response: the token if one is
+      // readable, else expires_in / access_token_expires_at (cookie mode on
+      // flask-headless-auth >= 0.3.0), else tokenRefreshInterval. Before
+      // 1.3.0 a cookie-mode response without a body token scheduled
+      // nothing, so the proactive chain died after one refresh.
+      // armRefreshTimer() is a no-op once this client is disposed, so a
+      // refresh that lands after unmount does not re-arm a timer.
+      this.scheduleRefreshFromResponse(data);
 
-      if (this.config.debug) {
-        console.log('[AuthClient] Token refresh successful');
-      }
-
+      this.log.debug('[AuthClient] Token refresh successful');
       this.lastRefreshFailure = null;
       return true;
     } catch (error) {
-      if (this.config.debug) {
-        console.error('[AuthClient] Token refresh failed:', error);
-      }
+      this.log.debug('[AuthClient] Token refresh failed:', error);
       // A thrown fetch is a network failure (offline, DNS, CORS), not a
       // verdict on the refresh token. Keep stored tokens so the session
       // survives the blip; only the schedule is stopped.
@@ -905,7 +1099,8 @@ export class AuthClient {
    * Exchange a single-use `oauth_code` (backend AUTHSVC_OAUTH_TOKEN_TRANSPORT
    * = 'code') for a session. Returns the same shape as login(): tokens in
    * the body when the backend's delivery mode puts them there, otherwise
-   * httpOnly cookies are set and only `user` comes back.
+   * httpOnly cookies are set and only `user` comes back. An MFA account
+   * gets `{ mfa_required, mfa_ticket }` instead.
    *
    * The code is single-use, so duplicate calls with the same code (React
    * StrictMode double effects, two AuthProvider instances, the popup and
@@ -943,23 +1138,33 @@ export class AuthClient {
     return this.request<OAuthProvidersResponse>(this.endpoints.oauthProviders, { method: 'GET' });
   }
 
+  /** Backend path that starts an OAuth login for `provider`. */
+  getOAuthLoginPath(provider: OAuthProvider): string {
+    if (provider === 'google') return this.endpoints.googleLogin;
+    if (provider === 'microsoft') return this.endpoints.microsoftLogin;
+    const template = this.endpoints.oauthLogin || DEFAULT_ENDPOINTS.oauthLogin;
+    const id = encodeURIComponent(provider);
+    return template.includes('{provider}') ? template.replace('{provider}', id) : `${template.replace(/\/$/, '')}/${id}`;
+  }
+
   /**
    * Get OAuth login URL
-   * @param provider - OAuth provider ('google' | 'microsoft')
+   * @param provider - OAuth provider id ('google', 'microsoft', or any provider the backend serves)
    * @param redirectUri - Frontend redirect URI after OAuth
    * @param customParams - Optional key-value pairs passed as query params to the backend.
    *   The backend stores them in the OAuth state and exposes them via
    *   `g.oauth_custom_data` for after_request hooks (e.g. promo codes).
+   *   A `redirect_uri` key is ignored.
    */
-  getOAuthUrl(provider: 'google' | 'microsoft', redirectUri?: string, customParams?: Record<string, string>): string {
-    const endpoint = provider === 'google' ? this.endpoints.googleLogin : this.endpoints.microsoftLogin;
-    const url = this.getUrl(endpoint);
+  getOAuthUrl(provider: OAuthProvider, redirectUri?: string, customParams?: Record<string, string>): string {
+    const url = this.getUrl(this.getOAuthLoginPath(provider));
     
     const finalRedirectUri = redirectUri || (typeof window !== 'undefined' ? window.location.origin : '');
     
     const params = new URLSearchParams({ redirect_uri: finalRedirectUri });
     if (customParams) {
       for (const [key, value] of Object.entries(customParams)) {
+        if (key === 'redirect_uri') continue;
         if (value) params.set(key, value);
       }
     }
@@ -990,6 +1195,28 @@ export class AuthClient {
     this.clearRefreshSchedule();
     this.refreshPromise = null;
     this.releaseRefreshLock();
+  }
+
+  /**
+   * Stop all proactive scheduling for good: clears the timer, and a
+   * refresh still in flight will not re-arm one when it lands. Stored
+   * tokens are left alone. AuthProvider calls this on unmount and when it
+   * replaces this client for a new config. activate() undoes it (React
+   * StrictMode runs effect cleanups once on mount).
+   */
+  dispose(): void {
+    this.active = false;
+    this.clearRefreshSchedule();
+  }
+
+  /** Re-enable scheduling after dispose(). Does not arm a timer by itself. */
+  activate(): void {
+    this.active = true;
+  }
+
+  /** False after dispose(). */
+  isActive(): boolean {
+    return this.active;
   }
 }
 

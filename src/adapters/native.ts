@@ -10,4 +10,5 @@ export { AsyncStorageAdapter } from '../core/AsyncStorageAdapter';
 export type { AsyncStorageInterface } from '../core/AsyncStorageAdapter';
 export { AuthClient } from '../core/AuthClient';
 export { TokenStorage } from '../core/TokenStorage';
+export { AuthError, isAuthError } from '../core/errors';
 export type { StorageAdapter, StorageStrategy, AuthConfig, AuthTokens, AuthResponse, User } from '../core/types';

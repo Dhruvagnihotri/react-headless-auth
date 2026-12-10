@@ -238,7 +238,11 @@ function LoginForm() {
     );
     
     if (result.success) {
-      router.push('/dashboard');
+      router.push('/dashboard');      // a session exists (since 1.3.0, only then)
+    } else if (result.mfaRequired) {
+      router.push('/login/verify');   // call verifyMfa(code) there, see "MFA" below
+    } else {
+      setError(result.error);         // server message; result.code is the machine code
     }
   };
 
@@ -269,12 +273,35 @@ function SignupForm() {
     
     if (result.success) {
       router.push('/verify-email');
+    } else if (result.accountCreated) {
+      router.push('/login');          // account exists, but no session was issued
     }
   };
 
   return <form onSubmit={handleSubmit}>{/* ... */}</form>;
 }
 ```
+
+### MFA (flask-headless-auth 0.3.0+)
+
+For an account with MFA, `login()` resolves `{ success: false, mfaRequired: true, mfaTicket }` and no session exists
+yet. `useAuth().mfaPending` holds the challenge until it is answered:
+
+```tsx
+function VerifyCode() {
+  const { mfaPending, verifyMfa, cancelMfa } = useAuth();
+  if (!mfaPending) return null;
+  const submit = async (code: string) => {
+    const result = await verifyMfa(code);   // sends { token: code, mfa_ticket }; never throws
+    if (!result.success) setError(result.error);
+  };
+  return <CodeForm onSubmit={submit} onCancel={cancelMfa} />;
+}
+```
+
+OAuth results (popup and redirect) can carry an MFA challenge too; the popup helpers then resolve
+`{ success: false, mfaRequired: true, mfaTicket }` and `mfaPending` is set the same way. The 1.2.x form
+`verifyMfa(email, code)` still works (it returns the raw response and throws on failure).
 
 ### OAuth Login
 
@@ -290,10 +317,19 @@ function SocialLogin() {
       <button onClick={() => microsoftLogin('/dashboard')}>
         Sign in with Microsoft
       </button>
+      <button onClick={() => loginWithProvider('github', { returnTo: '/dashboard' })}>
+        Sign in with GitHub
+      </button>
     </>
   );
 }
 ```
+
+The redirect lands back on your site's root and, once the session is established, AuthProvider navigates to the
+requested path (same-origin relative paths only; pass `navigate={router.replace}` to `<AuthProvider>` for a soft
+navigation). Any provider id works with `loginWithProvider` / `loginWithProviderPopup`; ids other than google and
+microsoft use `endpoints.oauthLogin` (default `/login/{provider}`). The browser always navigates top-level to the
+backend's `/login/<provider>`, so the backend can bind the OAuth state to a first-party cookie.
 
 #### Popup OAuth (keeps React state, no full-page redirect)
 
@@ -302,8 +338,9 @@ function SocialLoginPopup() {
   const { googleLoginPopup } = useAuth();
   return (
     <button onClick={async () => {
-      const { success, error } = await googleLoginPopup(); // callback path defaults to /auth/oauth-callback
-      if (!success) console.warn('OAuth failed:', error);   // 'popup_closed', 'popup_timeout', 'access_denied', ...
+      const { success, error, mfaRequired } = await googleLoginPopup(); // callback path defaults to /auth/oauth-callback
+      if (mfaRequired) return showMfaForm();
+      if (!success) console.warn('OAuth failed:', error); // 'popup_closed', 'popup_timeout', 'popup_superseded', 'access_denied', ...
     }}>
       Continue with Google
     </button>
@@ -325,13 +362,20 @@ export default function OAuthCallbackPage() {
 
 `<OAuthCallback />` (or the framework-agnostic `completeOAuthPopup()` from the core) reads the result from the URL
 (`#access_token=...`, `?access_token=...`, `?oauth_code=...` or `?error=...`), removes it from the address bar with
-`history.replaceState` before anything else runs, and hands it to the opener over three channels at once:
-`window.opener.postMessage`, a `BroadcastChannel`, and a short-lived `localStorage` entry. Each popup attempt carries a
-random `oauth_nonce` and only a result with the matching nonce is accepted. This matters because Google and Microsoft
-serve their sign-in pages with Cross-Origin-Opener-Policy headers that can null `window.opener`, which used to leave the
-user signed in on the server while the app never found out. If the page was reached through a full-page redirect
-(popup blocked, or `googleLogin()`), it completes the sign-in in place through `<AuthProvider>` and then navigates to
-`redirectTo` (pass `navigate={router.replace}` for a soft navigation).
+`history.replaceState` before anything else runs, and hands it to the opener over three channels at once: a
+short-lived `localStorage` entry (written first), a `BroadcastChannel`, and `window.opener.postMessage`. This matters
+because Google and Microsoft serve their sign-in pages with Cross-Origin-Opener-Policy headers that can null
+`window.opener`, which used to leave the user signed in on the server while the app never found out. Starting a second
+popup login while one is open cancels the first one (`error: 'popup_superseded'`). If the popup is blocked, the library
+falls back to a full-page redirect that keeps your `customParams` and returns to the current page
+(`fallbackToRedirect: false` on `loginWithProviderPopup` turns that off).
+
+**Every OAuth result is bound to the browser that started it.** Each attempt, popup or full-page redirect, carries a
+random `oauth_nonce` on its `redirect_uri`; redirect nonces are kept in the tab's `sessionStorage`. A result in a URL
+(tokens, `oauth_code`, MFA ticket, error) is accepted only when its nonce matches a pending attempt, and the URL is
+scrubbed either way. Without this, any link carrying an attacker's `?access_token=` could sign a visitor into the
+attacker's account (login CSRF). If the callback page was reached through a full-page redirect this tab started, it
+completes the sign-in in place through `<AuthProvider>` and then navigates to the login's `returnTo` or `redirectTo`.
 
 Errors from a full-page redirect return are exposed as `oauthError` on `useAuth()` (call `clearOAuthError()` once shown).
 
@@ -351,8 +395,11 @@ The code is exchanged exactly once, even under React StrictMode's double effects
 
 #### Migrating a hand-written popup callback page (1.2.x to 1.3.0)
 
-1. Upgrade to `@headlesskits/react-headless-auth@^1.3.0`. Nothing else changes yet: existing callback pages that post
-   `{ type: 'oauth-tokens', access_token, refresh_token }` to `window.opener` are still accepted.
+1. Upgrade to `@headlesskits/react-headless-auth@^1.3.0`. An existing callback page that posts
+   `{ type: 'oauth-tokens', access_token, refresh_token }` to `window.opener` keeps working, but only under strict
+   checks: the message must come from the popup window itself (`event.source`) and from your own origin. Messages from
+   any other window or frame are ignored. What no longer works is the "no opener, so redirect to `/?access_token=...`"
+   fallback such pages often have: a URL result without the nonce is rejected (that shape is exactly a login CSRF).
 2. Replace the body of your callback page with `<OAuthCallback />` (or call `completeOAuthPopup()` on load if you are not
    using React) and delete the old `postMessage` / `window.opener` / "redirect to `/?access_token=`" code.
 3. Deploy the frontend, then switch the backend to `AUTHSVC_OAUTH_TOKEN_TRANSPORT = 'code'` (or `'fragment'`). A
@@ -406,14 +453,17 @@ function ProfileEditor() {
 ```tsx
 const {
   // State
-  user,              // Current user object or null
+  user,              // Current user object or null (useAuth<MyUser>() to type it)
   isAuthenticated,   // Boolean: is user logged in?
   loading,           // Boolean: initial auth check in progress
-  
+  mfaPending,        // MfaChallenge | null: a second factor is waiting for verifyMfa(code)
+
   // Auth Actions
-  login,             // (email, password) => Promise<AuthResponse>
-  signup,            // (credentials) => Promise<AuthResponse>
-  logout,            // () => Promise<void>
+  login,             // (email, password) => Promise<{ success, error?, code?, status?, mfaRequired?, mfaTicket?, user? }>
+  signup,            // (credentials) => same, plus accountCreated
+  logout,            // () => Promise<{ success, error? }>
+  verifyMfa,         // (code) => Promise<{ success, error?, code? }>; legacy (email, code) still works
+  cancelMfa,         // () => void
   
   // User Actions
   updateUser,        // (data) => Promise<void>
@@ -423,8 +473,10 @@ const {
   // OAuth
   googleLogin,         // (redirectPath?) => void, full-page redirect
   microsoftLogin,      // (redirectPath?) => void, full-page redirect
-  googleLoginPopup,    // (callbackPath?, customParams?) => Promise<{ success, error? }>
-  microsoftLoginPopup, // (callbackPath?, customParams?) => Promise<{ success, error? }>
+  googleLoginPopup,    // (callbackPath?, customParams?) => Promise<{ success, error?, mfaRequired?, mfaTicket? }>
+  microsoftLoginPopup, // (callbackPath?, customParams?) => same
+  loginWithProvider,      // (provider, { returnTo?, params? }) => void, any provider id
+  loginWithProviderPopup, // (provider, { callbackPath?, params?, fallbackToRedirect? }) => Promise<...>
   oauthError,          // string | null, error from the last full-page OAuth return
   clearOAuthError,     // () => void
   getOAuthProviders,   // () => Promise<{ providers: { google, microsoft }, enabled }>
@@ -476,7 +528,9 @@ const {
     // Optional
     apiPrefix: '/api/auth',                    // API path prefix
     storageStrategy: 'cookie-first',           // 'cookie-first' | 'localStorage-only'
-    tokenRefreshInterval: 55 * 60 * 1000,      // 55 minutes
+    tokenRefreshInterval: 55 * 60 * 1000,      // proactive refresh delay when the token lifetime is
+                                                // unknown (no readable JWT and no expires_in, i.e.
+                                                // flask-headless-auth < 0.3.0 in cookie mode)
     enableProactiveRefresh: true,              // default true. Set false ONLY if every
                                                 // authenticated call already goes through
                                                 // createAuthFetch/useAuthFetch or this
@@ -491,17 +545,18 @@ const {
                                                 // refreshes - and so resets that clock -
                                                 // on an untouched tab too).
     
-    // OAuth
-    enableGoogle: true,
-    enableMicrosoft: true,
-    
+    // Run two independent auth instances on one origin (default '' keeps 1.2.x key names)
+    storageNamespace: '',
+
     // Custom Headers
     customHeaders: {
       'X-App-Version': '1.0.0',
     },
     
-    // Debug
-    debug: process.env.NODE_ENV === 'development',
+    // Logging
+    logLevel: 'warn',                          // 'silent' | 'error' | 'warn' | 'info' | 'debug'
+    logger: myLogger,                          // any { debug, info, warn, error }; default console
+    debug: process.env.NODE_ENV === 'development', // same as logLevel 'debug'
   }}
   
   // Optional: Lifecycle Hooks
@@ -572,9 +627,47 @@ Inject custom logic at any point:
 </AuthProvider>
 ```
 
-**Available hooks:** `beforeLogin`, `afterLogin`, `onLoginError`, `beforeSignup`, `afterSignup`, `onSignupError`, `beforeLogout`, `afterLogout`, `onLogoutError`, `beforeTokenRefresh`, `afterTokenRefresh`, `onTokenRefreshError`, `transformUser`, `onAuthError`
+**Available hooks:** `beforeLogin`, `afterLogin`, `onLoginError`, `beforeSignup`, `afterSignup`, `onSignupError`, `beforeLogout`, `afterLogout`, `onLogoutError`, `beforeTokenRefresh`, `afterTokenRefresh`, `onTokenRefreshError`, `transformUser`, `onAuthError`, `onLogout`, `onSessionExpired`, `onMfaRequired`
+
+`afterLogin` and `afterSignup` fire only once a session exists, with the loaded (transformed) user. `afterLogout` fires
+with `{ source: 'local' }` for a logout in this tab and `{ source: 'remote' }` when another tab logged out.
+`onLogout({ source })` fires for every way a session ends, including `'expired'` (refresh token rejected), which also
+fires `onSessionExpired`. Hooks are read on every event, so an inline `hooks={{...}}` object is fine.
+
+`enableGoogle`, `enableMicrosoft`, `googleClientId`, `microsoftClientId`, `enablePostHog` and `posthogApiKey` are
+deprecated: the library never read them (the backend owns provider configuration). Use `getOAuthProviders()` to find
+out what the backend has enabled, and wire analytics through hooks.
 
 ---
+
+## Upgrading from 1.2.x
+
+1.3.0 keeps the 1.2.x API, but a few behaviours change. Read these before upgrading.
+
+- **Server version.** MFA tickets and `expires_in` need flask-headless-auth 0.3.0. On 0.2.x the client degrades
+  gracefully: MFA falls back to the email-based `verifyMfa` request, and cookie-mode proactive refresh uses
+  `tokenRefreshInterval`.
+- **OAuth results need the nonce.** URL results (`?access_token=`, `#access_token=`, `?oauth_code=`, MFA tickets) are
+  accepted only when their `oauth_nonce` matches an attempt this browser started. If you start OAuth outside the
+  library (a hand-built link to `/login/google`), switch to `googleLogin()`, `loginWithProvider()` or the popup helpers,
+  or the result will be ignored.
+- **Custom callback pages.** Switch them to `<OAuthCallback />` (or `completeOAuthPopup()`). A hand-written page that
+  posts the legacy `oauth-tokens` message still works from inside the popup, but its "redirect to
+  `/?access_token=`" fallback no longer does.
+- **`googleLogin(path)` navigates.** After a redirect login the library now navigates to `path` (it used to put
+  `?redirect=path` on the URL and do nothing with it). Pass `navigate` to `<AuthProvider>` for router navigation, and
+  drop any code that read `?redirect=` yourself.
+- **`login()` / `signup()` success means a session.** They used to report `success: true` even when no session
+  resulted (and fire `afterLogin` with `user` undefined). Now `success` is false in that case (`code:
+  'session_not_established'`; signup adds `accountCreated: true`), MFA accounts get `mfaRequired`, and the hooks fire
+  only on real success.
+- **Error messages.** Thrown errors are `AuthError` instances with `status`, `code` and `details`. `.message` is now the
+  server's human message (it used to be `Request failed (401): <error>`). Branch on `error.code` / `error.status`
+  rather than parsing messages.
+- **Logging.** Default `logLevel` is `'warn'`, honoured everywhere, so the old informational `console.log` lines are
+  gone. Request bodies are never logged in plaintext, even at debug level.
+- **Packaging.** `'use client'` is only on the main entry; `./core` can be imported from Server Components and route
+  handlers. `AuthClient` from `.` and from `./core` is the same class. `react-dom` is an optional peer.
 
 ## 🔐 Security Features
 
