@@ -515,3 +515,70 @@ describe('generic user type (#14)', () => {
     expect(typedUser!.tenant).toBe('t1');
   });
 });
+
+describe('flask-headless-auth 0.2.x compatibility (final review)', () => {
+  it('a 0.2.x MFA login answer (message only) raises an email-based challenge that verifyMfa(code) completes', async () => {
+    const hooks = hookSpies();
+    await mountAnonymous({}, hooks);
+    // 0.2.12 /login for an mfa_enabled account: no mfa_required, no ticket, no user.
+    routes['/login'] = () => json({ message: 'MFA token sent to your registered contact' });
+    let result: any;
+    await act(async () => { result = await captured.login('u@example.com', 'pw'); });
+    expect(result).toMatchObject({ success: false, mfaRequired: true });
+    expect(result.code).toBeUndefined();
+    expect(captured.mfaPending).toMatchObject({ ticket: null, source: 'login', email: 'u@example.com' });
+    expect(hooks.onMfaRequired).toHaveBeenCalledTimes(1);
+    expect(hooks.onLoginError).not.toHaveBeenCalled();
+    expect(callsTo('/user/@me')).toHaveLength(0);
+
+    // 0.2.12 dual delivery: tokens in the body plus cookies.
+    routes['/verify-mfa'] = () => json({ msg: 'Login successful', access_token: 'AT', refresh_token: 'RT' });
+    routes['/user/@me'] = () => json({ user: USER });
+    let verified: any;
+    await act(async () => { verified = await captured.verifyMfa('123456'); });
+    expect(JSON.parse(String(callsTo('/verify-mfa')[0].init.body))).toEqual({ token: '123456', email: 'u@example.com' });
+    expect(verified).toMatchObject({ success: true, user: { id: 7 } });
+    expect(captured.isAuthenticated).toBe(true);
+    expect(hooks.afterLogin).toHaveBeenCalledTimes(1);
+  });
+
+  it('a normal session response is never read as a legacy MFA challenge', async () => {
+    await mountAnonymous();
+    routes['/login'] = () => json({ msg: 'Login successful', user: USER, message: 'mfa is optional' });
+    routes['/user/@me'] = () => json({ user: USER });
+    let result: any;
+    await act(async () => { result = await captured.login('u@example.com', 'pw'); });
+    expect(result.success).toBe(true);
+    expect(captured.mfaPending).toBeNull();
+  });
+
+  it('changeEmail in localStorage mode stores the re-issued tokens instead of probing with the stale ones', async () => {
+    localStorage.setItem('auth_access_token', 'OLD');
+    localStorage.setItem('auth_refresh_token', 'OLDR');
+    localStorage.setItem('auth_cookies_blocked', 'true');
+    let changed = false;
+    const NEW_USER = { ...USER, email: 'new@example.com' };
+    routes['/check-auth'] = (init) => (bearer(init) === 'Bearer OLD' ? json({ msg: 'ok' }) : json({ error: 'x' }, 401));
+    routes['/user/@me'] = (init) => {
+      const auth = bearer(init);
+      if (auth === 'Bearer NEW') return json({ user: NEW_USER });
+      // 0.2.12 looks the user up by the token's email: gone after the change.
+      if (auth === 'Bearer OLD') return changed ? json({ error: 'User not found' }, 404) : json({ user: USER });
+      return json({ error: 'missing token' }, 401); // cookies blocked
+    };
+    await render(<AuthProvider config={config()}><Probe /></AuthProvider>);
+    await waitFor(() => !captured.loading && captured.user !== null, 'signed in');
+
+    routes['/change-email'] = () => {
+      changed = true;
+      return json({ message: 'Email changed', user: NEW_USER, access_token: 'NEW', refresh_token: 'NEWR' });
+    };
+    let result: any;
+    await act(async () => { result = await captured.changeEmail('new@example.com', 'pw'); });
+    expect(result).toMatchObject({ success: true, user: { email: 'new@example.com' } });
+    expect(captured.isAuthenticated).toBe(true);
+    expect(captured.user).toMatchObject({ email: 'new@example.com' });
+    expect(localStorage.getItem('auth_access_token')).toBe('NEW');
+    expect(localStorage.getItem('auth_refresh_token')).toBe('NEWR');
+  });
+});

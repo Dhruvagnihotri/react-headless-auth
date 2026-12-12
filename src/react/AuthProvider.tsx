@@ -164,6 +164,18 @@ function isMfaResponse(response: AuthResponse | null | undefined): boolean {
   return flag === true || flag === 1 || flag === '1' || flag === 'true';
 }
 
+/**
+ * flask-headless-auth 0.2.x answers a password login for an MFA account
+ * with 200 `{ message: 'MFA token sent to your registered contact' }`: no
+ * `mfa_required`, no tokens, no user. Every 0.2.x session response carries
+ * tokens or a `user`, so that shape is read as an email-based challenge
+ * (ticket null) instead of probing for a session that cannot exist.
+ */
+function isLegacyMfaLoginResponse(response: AuthResponse | null | undefined): boolean {
+  if (!response || response.access_token || response.refresh_token || response.user) return false;
+  return typeof response.message === 'string' && /\bmfa\b/i.test(response.message);
+}
+
 type SessionOutcome<TUser> =
   | { success: true; user: TUser }
   | { success: false; mfa?: MfaChallenge };
@@ -473,7 +485,7 @@ export function AuthProvider<TUser = User>({
     response: AuthResponse,
     context: { source: MfaChallenge['source'] | 'mfa'; email?: string; returnTo?: string | null }
   ): Promise<SessionOutcome<TUser>> => {
-    if (isMfaResponse(response)) {
+    if (isMfaResponse(response) || (context.source === 'login' && isLegacyMfaLoginResponse(response))) {
       if (context.source === 'mfa') return { success: false };
       const challenge: MfaChallenge = {
         ticket: typeof response.mfa_ticket === 'string' && response.mfa_ticket ? response.mfa_ticket : null,
@@ -1136,25 +1148,33 @@ export function AuthProvider<TUser = User>({
     try {
       const response = await client.changeEmail(newEmail, password);
 
+      let finalUser: TUser | null | undefined;
       if (response.access_token && response.refresh_token) {
-        await completeAuthentication(
+        // The stored tokens are bound to the OLD email. Drop them first (as
+        // login() does), or the cookie probe in completeAuthentication sends
+        // the stale bearer token, gets rejected, and the re-issued tokens are
+        // discarded: a localStorage-mode user ends up with isAuthenticated
+        // false and a dead session.
+        await storage.clearTokens();
+        pendingTokens.current = null;
+        finalUser = await completeAuthentication(
           { access_token: response.access_token, refresh_token: response.refresh_token },
           response
         );
-      }
-      if (response.user) {
-        setUser(response.user as TUser);
+      } else if (response.user) {
+        finalUser = response.user as TUser;
+        setUser(finalUser);
       } else {
-        await refreshUser();
+        finalUser = await refreshUser();
       }
 
-      await hookManager.trigger('afterUserUpdate', { user: response.user });
+      await hookManager.trigger('afterUserUpdate', { user: finalUser ?? response.user });
 
-      return { success: true, message: response.message, user: response.user as TUser | undefined };
+      return { success: true, message: response.message, user: (finalUser ?? response.user) as TUser | undefined };
     } catch (error: any) {
       return { success: false, error: error.message };
     }
-  }, [client, completeAuthentication, refreshUser, hookManager, setUser]);
+  }, [client, storage, completeAuthentication, refreshUser, hookManager, setUser]);
 
   /**
    * Delete the authenticated user's account, then clear local session.

@@ -88,6 +88,12 @@
 - `logLevel` was ignored and AuthProvider logged with unconditional `console.log`.
 - An inline `hooks={{...}}` or `storageAdapter={new ...}` rebuilt internals every render; the context value is memoized.
 - package.json `exports` pointed both `import` and `require` types at `.d.ts`; ESM now gets `.d.mts`.
+- On flask-headless-auth 0.2.x an MFA account's login (`{ message: 'MFA token sent...' }`, no `mfa_required`) was
+  reported as `session_not_established` after a pointless `/user/@me` probe; it now raises an email-based
+  `mfaPending` challenge that `verifyMfa(code)` completes.
+- `changeEmail()` in localStorage mode probed the session with the stale pre-change bearer token, so the re-issued
+  tokens were discarded and the user was left signed out (0.2.x rejects the old-email token). Stored tokens are now
+  dropped first, as `login()` does, and the returned user is the loaded (transformed) one.
 
 ### Changed (upgrade notes)
 - Requires flask-headless-auth 0.3.0 for MFA tickets and `expires_in`, but degrades gracefully on 0.2.x (email-based

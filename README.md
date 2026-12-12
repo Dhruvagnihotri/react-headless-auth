@@ -646,7 +646,10 @@ out what the backend has enabled, and wire analytics through hooks.
 
 - **Server version.** MFA tickets and `expires_in` need flask-headless-auth 0.3.0. On 0.2.x the client degrades
   gracefully: MFA falls back to the email-based `verifyMfa` request, and cookie-mode proactive refresh uses
-  `tokenRefreshInterval`.
+  `tokenRefreshInterval`. One 0.2.x gap: when `AUTHSVC_ALLOWED_REDIRECT_ORIGINS` rejects a `redirect_uri`, 0.2.x
+  falls back to its default URL without the `oauth_nonce`, so the result is refused (redirect flow: `oauthError`
+  `'oauth_nonce_missing'`). List every frontend origin you serve, staging and preview hosts included. 0.3.0 keeps the
+  nonce on that fallback.
 - **OAuth results need the nonce.** URL results (`?access_token=`, `#access_token=`, `?oauth_code=`, MFA tickets) are
   accepted only when their `oauth_nonce` matches an attempt this browser started. If you start OAuth outside the
   library (a hand-built link to `/login/google`), switch to `googleLogin()`, `loginWithProvider()` or the popup helpers,
