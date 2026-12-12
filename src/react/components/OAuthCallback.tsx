@@ -107,6 +107,8 @@ export function useOAuthCallback(options: UseOAuthCallbackOptions = {}): UseOAut
       error = outcome.result.error;
     } else if (outcome.mode === 'popup') {
       status = 'delivered';
+    } else if (outcome.mode === 'none') {
+      status = 'idle';
     } else if (!auth) {
       status = 'idle';
     } else if (authLoading) {

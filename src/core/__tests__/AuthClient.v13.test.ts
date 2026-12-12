@@ -377,4 +377,15 @@ describe('establishSession (AuthClient without AuthProvider)', () => {
     expect(client.hasRefreshScheduled()).toBe(true);
     client.dispose();
   });
+
+  it('includes customHeaders in _performRefresh requests', async () => {
+    routes['/token/refresh'] = () => json({ access_token: 'a2', refresh_token: 'r2' });
+    const { client, storage } = makeClient({ customHeaders: { 'X-Tenant': 'acme' } }, 'localStorage-only');
+    await storage.setTokens('a1', 'r1');
+    expect(await client.refreshToken()).toBe(true);
+    expect(refreshCalls()).toBe(1);
+    const refreshReq = calls.find((c) => c.path === '/token/refresh')!;
+    expect((refreshReq.init.headers as Record<string, string>)['X-Tenant']).toBe('acme');
+    client.dispose();
+  });
 });

@@ -1026,6 +1026,7 @@ export class AuthClient<TUser = User> {
     try {
       const usingLocalStorage = await this.storage.shouldUseLocalStorage();
       const headers: Record<string, string> = {
+        ...this.config.customHeaders,
         'Content-Type': 'application/json',
       };
 

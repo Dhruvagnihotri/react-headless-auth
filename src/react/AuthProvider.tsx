@@ -681,6 +681,16 @@ export function AuthProvider<TUser = User>({
     // Expired popup results left behind by an earlier attempt.
     gcStoredOAuthResults();
 
+    // If <OAuthCallback /> on this page already processed a popup return,
+    // do not run checkAuth(): this window is about to close and calling
+    // /check-auth or /user/@me (and clearing tokens on 401) can race and
+    // wipe the opener's freshly written localStorage tokens.
+    if (getOAuthGlobalState().lastCallback?.mode === 'popup') {
+      setLoading(false);
+      onReadyRef.current?.();
+      return;
+    }
+
     (async () => {
       if (taken) {
         try {

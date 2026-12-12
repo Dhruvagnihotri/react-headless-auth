@@ -476,12 +476,21 @@ describe('<OAuthCallback />', () => {
     vi.spyOn(window, 'close').mockImplementation(() => {});
     routes['/oauth/exchange'] = () => json({ user: USER });
 
-    await render(<AuthProvider config={config()}><OAuthCallback /></AuthProvider>);
+    await render(<AuthProvider config={config()}><Probe /><OAuthCallback /></AuthProvider>);
     expect(window.location.href).toBe(`${ORIGIN}/auth/oauth-callback`);
     expect(FakeBroadcastChannel.sent[0].data).toEqual({ type: 'oauth-tokens', nonce: 'abc', oauth_code: 'c1' });
     expect(container.querySelector('[data-oauth-status]')?.getAttribute('data-oauth-status')).toBe('delivered');
-    await waitFor(() => calls.length > 0, 'provider init');
+    await waitFor(() => !captured.loading, 'provider settled');
     expect(callsTo('/oauth/exchange')).toHaveLength(0);
+    expect(callsTo('/check-auth')).toHaveLength(0);
+  });
+
+  it('stays idle and does not navigate when opened without OAuth params', async () => {
+    setUrl('/auth/oauth-callback');
+    const navigate = vi.fn();
+    await render(<AuthProvider config={config()}><OAuthCallback navigate={navigate} /></AuthProvider>);
+    await waitFor(() => container.querySelector('[data-oauth-status="idle"]') !== null, 'idle state');
+    expect(navigate).not.toHaveBeenCalled();
   });
 
   it('on a full-page redirect: signs in through AuthProvider, then navigates', async () => {
@@ -511,5 +520,35 @@ describe('<OAuthCallback />', () => {
     await waitFor(() => container.querySelector('[data-oauth-status="error"]') !== null, 'error state');
     expect(container.textContent).toContain('access_denied');
     expect(navigate).not.toHaveBeenCalled();
+  });
+
+  it('in a popup: AuthProvider does not run checkAuth() or wipe opener tokens in localStorage', async () => {
+    // Simulate opener storing tokens into shared localStorage right as the popup delivers over BroadcastChannel
+    const ch = new BroadcastChannel(OAUTH_BROADCAST_CHANNEL);
+    ch.addEventListener('message', (ev) => {
+      if (ev.data?.nonce === 'popup-wipe-n') {
+        localStorage.setItem('auth_access_token', 'OPENER_AT');
+        localStorage.setItem('auth_refresh_token', 'OPENER_RT');
+      }
+    });
+    setUrl('/auth/oauth-callback?oauth_nonce=popup-wipe-n&access_token=POP_AT&refresh_token=POP_RT');
+    vi.spyOn(window, 'close').mockImplementation(() => {});
+
+    await render(
+      <AuthProvider config={config({ storageStrategy: 'localStorage-only' })}>
+        <Probe />
+        <OAuthCallback />
+      </AuthProvider>
+    );
+    await waitFor(() => !captured.loading, 'provider settled');
+    await act(async () => {
+      await new Promise((r) => setTimeout(r, 20));
+    });
+    ch.close();
+
+    expect(localStorage.getItem('auth_access_token')).toBe('OPENER_AT');
+    expect(localStorage.getItem('auth_refresh_token')).toBe('OPENER_RT');
+    expect(callsTo('/check-auth')).toHaveLength(0);
+    expect(callsTo('/user/@me')).toHaveLength(0);
   });
 });

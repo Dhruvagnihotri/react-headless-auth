@@ -1,5 +1,12 @@
 # Changelog
 
+## 1.3.1
+
+### Fixed
+- **Popup `<OAuthCallback />` inside `<AuthProvider>` no longer races opener `localStorage` tokens.** `AuthProvider` now skips its mount-time `checkAuth()` call when `<OAuthCallback />` already completed in `'popup'` mode, preventing the closing popup window from clearing tokens written by the opener.
+- **`<OAuthCallback />` stays idle when visited with no OAuth parameters.** When mounted inside an `<AuthProvider>` with `mode === 'none'`, it reports `'idle'` rather than redirecting.
+- **`AuthClient` sends `config.customHeaders` on `/token/refresh` requests.** Custom headers (such as tenant or request-tracking headers) are now included during token refresh just as in other requests.
+
 ## 1.3.0
 
 ### Added
